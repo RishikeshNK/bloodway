@@ -1,0 +1,109 @@
+/// Step 1 feasibility probe: does `sql.pg` give bloodway what it needs? Run via scripts/feasibility.sh.
+namespace bloodway.probe
+
+/// Kept out of the output: only the failed check's name is printed.
+priv struct CheckFailed { name: str }
+
+priv fn env(name: str) -> str needs { std.sys.Env } fails { CheckFailed } {
+    let .Some(v) = std.sys.Env.var(name) else { fail CheckFailed { name: "missing $name" } }
+    v
+}
+
+priv fn check(name: str, ok: bool, saw: str) needs { std.sys.Stdio } fails { CheckFailed, std.sys.IoError } {
+    let mark = if ok { "ok  " } else { "FAIL" }
+    std.sys.Stdio.write_out("$mark $name: $saw\n")?
+    if !ok { fail CheckFailed { name: name.clone() } }
+}
+
+/// First column of the first row of the last result, as text.
+priv fn scalar(mut c: pg.Conn, sql: str) -> str needs { std.sys.Net, std.sys.Poll } fails { pg.Error, std.Malformed } {
+    let results = c.simple_query(sql)?
+    let last = results.len() - 1
+    let .Some(cell) = results[last].rows[0][0] else { return "NULL" }
+    cell.to_str()?
+}
+
+// Raw: in an ordinary Blood string `$$` means one dollar sign.
+priv const FUNCTION_SQL: str = r#"
+CREATE FUNCTION bw_sign(n integer) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE
+    label text := 'zero; not a split';
+BEGIN
+    -- a comment; with a semicolon
+    IF n > 0 THEN label := 'positive';
+    ELSIF n < 0 THEN label := 'negative';
+    END IF;
+    RETURN label;
+END;
+$$;
+"#
+
+priv fn probe(pool: sql.pg.Pool, mut a: pg.Conn, mut b: pg.Conn)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Stdio }
+    fails { pg.Error, std.Malformed, std.sys.IoError, CheckFailed }
+{
+    let version = scalar(mut a, "SHOW server_version")?
+    check("connect", version.starts_with("17"), version)?
+
+    let _ = a.simple_query(FUNCTION_SQL)?
+    let signs = scalar(mut a, "SELECT bw_sign(5) || '/' || bw_sign(-5) || '/' || bw_sign(0)")?
+    check("multi-line dollar-quoted function", signs == "positive/negative/zero; not a split", signs)?
+
+    let _ = a.simple_query("CREATE TABLE bw_t(id integer)")?
+    let _ = a.simple_query("BEGIN")?
+    let _ = a.simple_query("INSERT INTO bw_t VALUES (1)")?
+    let _ = a.simple_query("COMMIT")?
+    let kept = scalar(mut b, "SELECT count(*) FROM bw_t")?
+    check("commit is visible to another session", kept == "1", kept)?
+
+    let _ = a.simple_query("BEGIN")?
+    let _ = a.simple_query("INSERT INTO bw_t VALUES (2)")?
+    let _ = a.simple_query("ROLLBACK")?
+    let after = scalar(mut b, "SELECT count(*) FROM bw_t")?
+    check("rollback discards the row", after == "1", after)?
+
+    let _ = a.simple_query("SELECT pg_advisory_lock(424242)")?
+    let while_held = scalar(mut b, "SELECT pg_try_advisory_lock(424242)")?
+    check("advisory lock blocks another session", while_held == "f", while_held)?
+    let _ = a.simple_query("SELECT pg_advisory_unlock(424242)")?
+    let released = scalar(mut b, "SELECT pg_try_advisory_lock(424242)")?
+    check("advisory unlock frees it", released == "t", released)?
+
+    // "é" is one character but two bytes, so this shows which one `position` counts.
+    let bad = "SELECT 'é',\n  nope FROM bw_t"
+    let got = try { let _ = a.simple_query(bad)?; "no error" } catch {
+        pg.Error.Server(e) => "${e.code} at ${e.position}: ${e.message}",
+        _ => ?
+    }
+    check("error code and position", got == "42703 at 15: column \"nope\" does not exist", got)?
+    let alive = scalar(mut a, "SELECT 1")?
+    check("session usable after an error", alive == "1", alive)?
+
+    let _ = a.simple_query("CREATE INDEX CONCURRENTLY bw_i ON bw_t(id)")?
+    let valid = scalar(mut a, "SELECT indisvalid FROM pg_index WHERE indexrelid = 'bw_i'::regclass")?
+    check("CREATE INDEX CONCURRENTLY outside a transaction", valid == "t", valid)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let port = std.num.parse_u64(env("BW_PORT")?)?.to_u16()
+            let config = pg.Config {
+                host: env("BW_HOST")?, port, user: env("BW_USER")?, password: env("BW_PASSWORD")?,
+                database: env("BW_DB")?, sslmode: .Disable, application_name: "bloodway-probe",
+            }
+            let pool = sql.pg.Pool.open(sql.pg.PoolConfig.from_pg(config))?
+            defer pool.close()
+            let a = pool.acquire()?
+            defer pool.discard(move a)
+            let b = pool.acquire()?
+            defer pool.discard(move b)
+            probe(pool, mut a.conn, mut b.conn)?
+            0
+        } catch {
+            CheckFailed { name } => { std.sys.Stdio.eprintln("probe failed: $name"); 1 }
+            pg.Error.Server(e) => { std.sys.Stdio.eprintln("postgres ${e.code}: ${e.message}"); 1 }
+            _ => { std.sys.Stdio.eprintln("probe failed"); 1 }
+        }
+    }
+}
