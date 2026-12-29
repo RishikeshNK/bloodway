@@ -61,7 +61,6 @@ Confirmed against a live Flyway, in both directions: whichever starts second wai
 
 - PostgreSQL versions other than 17.12. In Flyway, `ALTER TYPE ... ADD VALUE` counts as non-transactional before PostgreSQL 12; `bloodway` always runs it in a transaction.
 - Linux and Windows.
-- The two tools reading the same `flyway.toml`: its settings are tested one tool at a time.
 - A successful TLS connection to a real certificate. Refusing a self-signed one is confirmed.
 - IPv6: Blood's `pg` package can't connect to an IPv6 address.
 - `standard_conforming_strings = off`: known not to work for plain strings with backslash escapes, which are refused or fail.
