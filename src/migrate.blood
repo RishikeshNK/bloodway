@@ -41,11 +41,10 @@ pub fn run(m: bloodway.plan.Migration, rank: i64, home: bloodway.history.Home, c
         version: if m.version is .Some(v) { Option.Some(v.text.clone()) } else { Option<str>.None }, description: m.description.clone(), kind: "SQL",
         script: m.script.clone(), checksum: .Some(m.checksum), execution_ms: 0, success: true,
     }
-    if in_transaction { let _ = work.simple_query("BEGIN")? }
     let waits = false
     for s in statements {
         waits = waits || s.waits_for_others
-        // The script may have ended the transaction itself; like the Java driver, start another.
+        // Not only for the first statement: a script may commit by itself, and the Java driver then starts another.
         if in_transaction && work.tx_status() == pg.TxStatus.Idle { let _ = work.simple_query("BEGIN")? }
         try { let _ = work.simple_query(s.text)? } catch {
             pg.Error.Server(e) => {
