@@ -1,0 +1,41 @@
+/// Migration versions: whole numbers of any size separated by dots, compared part by part.
+namespace bloodway.version
+
+pub struct Version {
+    /// As written, with `_` turned into `.`; the history table stores this form.
+    pub text: str,
+    /// Digits of each part without leading zeros. Trailing zero parts are dropped, so 1.0 equals 1.
+    priv parts: Vec<str>,
+}
+
+pub fn Version.parse(raw: str) -> Option<Version> {
+    let text = raw.replace("_", ".")
+    let parts: Vec<str> = []
+    for part in text.split(".") {
+        if part.len() == 0 || std.text.skip_bytes(part, 0, std.text.is_ascii_digit) < part.len() { return .None }
+        parts.push(part[std.text.skip_bytes(part, 0, { b => b == '0' })..].clone())
+    }
+    while parts.len() > 1 && parts[parts.len() - 1].len() == 0 { let _ = parts.try_pop() }
+    .Some(Version { text, parts })
+}
+
+/// Equal versions have equal keys.
+pub fn Version.key(v: Version) -> str { "V${std.text.join(v.parts, ".")}" }
+
+impl std.Ord for Version {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        for i in 0..std.num.max(a.parts.len(), b.parts.len()) {
+            let x: view str = if i < a.parts.len() { a.parts[i] } else { "" }
+            let y: view str = if i < b.parts.len() { b.parts[i] } else { "" }
+            // Without leading zeros, more digits means a bigger number.
+            let order = x.len().cmp(y.len()).then(std.text.cmp(x, y))
+            if order != Ordering.Equal { return order }
+        }
+        .Equal
+    }
+    fn unordered(_v: Self) -> bool { false }
+}
+
+impl std.Eq for Version {
+    fn eq(a: Self, b: Self) -> bool { std.Ord.cmp(a, b) == Ordering.Equal }
+}

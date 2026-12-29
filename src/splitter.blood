@@ -1,0 +1,232 @@
+/// Splits a script into statements the way PostgreSQL reads them, and sorts them into those that can
+/// and can't run in a transaction the way Flyway does.
+namespace bloodway.splitter
+
+pub struct Statement {
+    /// Without leading comments and the final semicolon.
+    pub text: str,
+    /// Line in the file where `text` starts.
+    pub line: u64,
+    pub transactional: bool,
+    /// CREATE INDEX CONCURRENTLY, which waits for every other open transaction.
+    pub waits_for_others: bool,
+}
+
+@derive(Copy, Eq)
+pub enum Error {
+    CopyFromStdin { line: u64 },
+    UnclosedComment { line: u64 },
+    Unfinished { line: u64 },
+    Mixed { line: u64 },
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .CopyFromStdin(line) => "line $line: COPY ... FROM STDIN is not supported",
+        .UnclosedComment(line) => "line $line: this /* comment is never closed",
+        .Unfinished(line) => "line $line: statement ends inside a parenthesis or BEGIN ATOMIC block",
+        .Mixed(line) => "line $line: the file mixes statements that can and can't run in a transaction; move this one to its own migration",
+    }
+}
+
+/// Flyway looks at no more than this many keywords to decide what a statement is.
+priv const MAX_KEYWORDS: u64 = 10
+
+priv const NOT_IN_TRANSACTION: [str; 19] = [
+    "CREATE DATABASE", "CREATE TABLESPACE", "CREATE SUBSCRIPTION",
+    "DROP DATABASE", "DROP TABLESPACE", "DROP SUBSCRIPTION",
+    "CREATE INDEX CONCURRENTLY", "CREATE UNIQUE INDEX CONCURRENTLY",
+    "DROP INDEX CONCURRENTLY", "DROP UNIQUE INDEX CONCURRENTLY",
+    "REINDEX SCHEMA", "REINDEX DATABASE", "REINDEX SYSTEM",
+    "REINDEX VERBOSE SCHEMA", "REINDEX VERBOSE DATABASE", "REINDEX VERBOSE SYSTEM",
+    "ALTER SYSTEM", "VACUUM", "DISCARD ALL",
+]
+
+priv fn is_word_start(c: u8) -> bool { std.text.is_ascii_alpha(c) || c == '_' || c >= 128 }
+
+priv fn word_end(s: [u8], from: u64) -> u64 {
+    let at = from
+    while at < s.len() && (is_word_start(s[at]) || std.text.is_ascii_digit(s[at]) || s[at] == '$') { at += 1 }
+    at
+}
+
+/// `from` is just after the opening quote. Returns the end of the text if it is never closed.
+priv fn quote_end(s: [u8], from: u64, quote: u8, backslash: bool) -> u64 {
+    let at = from
+    while at < s.len() {
+        if backslash && s[at] == '\\' {
+            at += 2
+        } else if s[at] != quote {
+            at += 1
+        } else if at + 1 < s.len() && s[at + 1] == quote {
+            at += 2
+        } else {
+            return at + 1
+        }
+    }
+    s.len()
+}
+
+/// `from` is just after the opening `/*`. Comments nest.
+priv fn comment_end(s: [u8], from: u64) -> Option<u64> {
+    let depth: u64 = 1
+    let at = from
+    while at + 1 < s.len() {
+        if s[at] == '/' && s[at + 1] == '*' {
+            depth += 1
+            at += 2
+        } else if s[at] == '*' && s[at + 1] == '/' {
+            depth -= 1
+            at += 2
+            if depth == 0 { return .Some(at) }
+        } else {
+            at += 1
+        }
+    }
+    .None
+}
+
+/// `from` is a `$`. Returns the end of the dollar-quoted string, or `.None` if it is just a `$`.
+priv fn dollar_quote_end(text: str, from: u64) -> Option<u64> {
+    let s: [u8] = text
+    let at = from + 1
+    if at < s.len() && std.text.is_ascii_digit(s[at]) { return .None }
+    while at < s.len() && (is_word_start(s[at]) || std.text.is_ascii_digit(s[at])) { at += 1 }
+    if at >= s.len() || s[at] != '$' { return .None }
+    let tag = text[from..(at + 1)].clone()
+    let close = text.find_from(tag, at + 1) ?? { return .Some(s.len()) }
+    .Some(close + tag.len())
+}
+
+/// Skips the rest of a dotted name, so the `end` in `x.end` isn't taken for a keyword.
+priv fn name_end(s: [u8], from: u64) -> u64 {
+    let at = from
+    while at < s.len() && s[at] == '.' {
+        at += 1
+        at = if at < s.len() && s[at] == '"' { quote_end(s, at + 1, '"', false) } else { word_end(s, at) }
+    }
+    at
+}
+
+priv fn is_keyword(word: [u8]) -> bool {
+    for c in word {
+        if !is_word_start(c) { return false }
+    }
+    true
+}
+
+priv fn newlines(s: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in s { if c == '\n' { n += 1 } }
+    n
+}
+
+/// Line of the 1-based character `position` PostgreSQL reports for an error in `text`.
+pub fn line_at(statement: Statement, position: u64) -> u64 {
+    let seen: u64 = 0
+    let line = statement.line
+    for c in std.text.chars(statement.text) {
+        seen += 1
+        if seen >= position { break }
+        if c == '\n' { line += 1 }
+    }
+    line
+}
+
+/// shortcut: assumes standard_conforming_strings is on, so only E'' strings have backslash escapes.
+pub fn split(text: str) -> Vec<Statement> fails { Error } {
+    let s: [u8] = text
+    let out: Vec<Statement> = []
+    let start: Option<u64> = .None
+    let line: u64 = 1
+    let counted: u64 = 0
+    let parens: i64 = 0
+    let blocks: u64 = 0
+    let after_begin = false
+    let keywords = ""
+    let keyword_count: u64 = 0
+    let transactional = true
+    let waits_for_others = false
+    let at: u64 = if text.starts_with(bloodway.checksum.BOM) { bloodway.checksum.BOM.len() } else { 0 }
+    while at < s.len() {
+        let c = s[at]
+        let next: u8 = if at + 1 < s.len() { s[at + 1] } else { 0 }
+        if std.text.is_ascii_space(c) {
+            at += 1
+            continue
+        }
+        if c == '-' && next == '-' {
+            while at < s.len() && s[at] != '\n' && s[at] != '\r' { at += 1 }
+            continue
+        }
+        if c == '/' && next == '*' {
+            at = comment_end(s, at + 2) ?? { fail Error.UnclosedComment(line + newlines(s[counted..at])) }
+            continue
+        }
+        if c == ';' && parens <= 0 && blocks == 0 {
+            if start is .Some(from) {
+                out.push(Statement { text: text[from..at].clone(), line, transactional, waits_for_others })
+            }
+            start = .None
+            parens = 0
+            after_begin = false
+            keywords = ""
+            keyword_count = 0
+            transactional = true
+            waits_for_others = false
+            at += 1
+            continue
+        }
+        if start is .None {
+            start = .Some(at)
+            line += newlines(s[counted..at])
+            counted = at
+        }
+        let was_after_begin = after_begin
+        after_begin = false
+        if is_word_start(c) && !((c == 'e' || c == 'E') && next == '\'') {
+            let end = word_end(s, at)
+            let past = name_end(s, end)
+            if past == end && is_keyword(s[at..end]) && parens <= 0 {
+                let word = std.text.ascii_upper_str(text[at..end].clone())
+                if word == "ATOMIC" && was_after_begin || word == "CASE" && blocks > 0 { blocks += 1 }
+                if word == "END" && blocks > 0 { blocks -= 1 }
+                after_begin = word == "BEGIN"
+                keyword_count += 1
+                if keyword_count <= MAX_KEYWORDS {
+                    if keyword_count > 1 { keywords.push(" ") }
+                    keywords.push(word)
+                    for k in NOT_IN_TRANSACTION { if keywords == k { transactional = false } }
+                    if !transactional && keywords.starts_with("CREATE") && keywords.ends_with("CONCURRENTLY") { waits_for_others = true }
+                    if keywords.starts_with("COPY ") && keywords.ends_with(" FROM STDIN") { fail Error.CopyFromStdin(line) }
+                }
+            }
+            at = past
+        } else if c == '\'' {
+            at = quote_end(s, at + 1, '\'', false)
+        } else if next == '\'' && (c == 'e' || c == 'E') {
+            at = quote_end(s, at + 2, '\'', true)
+        } else if c == '"' {
+            at = name_end(s, quote_end(s, at + 1, '"', false))
+        } else if c == '$' {
+            at = dollar_quote_end(text, at) ?? at + 1
+        } else {
+            if c == '(' { parens += 1 }
+            if c == ')' { parens -= 1 }
+            at += 1
+        }
+    }
+    if start is .Some(from) {
+        if parens > 0 || blocks > 0 { fail Error.Unfinished(line) }
+        out.push(Statement { text: text[from..].trim_end(), line, transactional, waits_for_others })
+    }
+    out
+}
+
+/// Whether the whole script can run in a transaction. Flyway refuses a mix of both kinds.
+pub fn in_transaction(statements: Vec<Statement>) -> bool fails { Error } {
+    for st in statements {
+        if st.transactional != statements[0].transactional { fail Error.Mixed(st.line) }
+    }
+    statements.len() == 0 || statements[0].transactional
+}

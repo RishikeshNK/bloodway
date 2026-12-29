@@ -1,0 +1,27 @@
+/// Replaces `${name}` everywhere in a script, comments and strings included, as Flyway does.
+namespace bloodway.placeholders
+
+pub struct Undefined { pub name: str }
+
+/// `values` has lowercase keys, because names ignore case.
+pub fn replace(text: str, values: Map<str, str>) -> str fails { Undefined } {
+    let out = ""
+    let copied: u64 = 0
+    let at: u64 = 0
+    while std.text.find_byte_from(text, at, { b => b == '$' }) is .Some(dollar) {
+        if !std.text.matches_at(text, dollar, r"${") {
+            // Flyway takes `$` and the character after it together, so `$${a}` is left alone.
+            at = std.num.min(dollar + 2, text.len())
+            continue
+        }
+        let end = text.find_from("}", dollar) ?? { fail Undefined { name: text[(dollar + 2)..].clone() } }
+        let name = text[(dollar + 2)..end].clone()
+        let .Some(value) = values.get_view_str(std.text.lower(name)) else { fail Undefined { name } }
+        out.push(text[copied..dollar])
+        out.push(value)
+        copied = end + 1
+        at = copied
+    }
+    out.push(text[copied..])
+    out
+}

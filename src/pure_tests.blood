@@ -1,0 +1,239 @@
+/// Unit and property tests for the parts that need no files, network or clock.
+/// harness/compare.py checks the same parts against real Flyway.
+namespace bloodway.pure_tests
+
+priv fn v(text: str) -> bloodway.version.Version {
+    let .Some(x) = bloodway.version.Version.parse(text) else { return v("0") }
+    x.clone()
+}
+
+// --- versions ---
+
+test "versions compare as numbers, part by part" {
+    assert v("2") < v("10")
+    assert v("1.0") == v("1")
+    assert v("2_0_0") == v("2")
+    assert v("003") == v("3")
+    assert v("1.0.1") > v("1")
+    assert v("2.9") < v("2.10")
+    assert v("0") == v("0.0")
+    assert v("99999999999999999999") > v("20240101120000")
+    assert v("1_0_1").text == "1.0.1"
+    assert v("003").text == "003"
+}
+
+test "anything but digits and separators is not a version" {
+    for bad in ["", "1a", "a", "1..2", "1.", ".1", "-1", "1 ", "é", "_"] {
+        assert bloodway.version.Version.parse(bad) is .None
+    }
+}
+
+test "version order matches comparing the numbers, and equal versions share a key" {
+    verify.property(seed: 11, trials: 500) { mut t =>
+        let a = [t.pick(3), t.pick(12), t.pick(3)]
+        let b = [t.pick(3), t.pick(12), t.pick(3)]
+        let want = a[0].cmp(b[0]).then(a[1].cmp(b[1])).then(a[2].cmp(b[2]))
+        // A zero last part may be left out, and leading zeros mean nothing.
+        let x = if a[2] == 0 { v("0${a[0]}.${a[1]}") } else { v("${a[0]}_${a[1]}_${a[2]}") }
+        let y = v("${b[0]}.00${b[1]}.${b[2]}")
+        std.Ord.cmp(x, y) == want && (x.key() == y.key()) == (want == Ordering.Equal)
+    }
+}
+
+// --- file names ---
+
+priv fn described(file: str) -> str {
+    match bloodway.names.parse(file) {
+        .Versioned { version, description } => "V|${version.text}|$description",
+        .Repeatable(d) => "R|$d",
+        .Unsupported(_) => "unsupported",
+        .Ignored(w) => if w == "" { "ignored" } else { "warned" },
+    }
+}
+
+test "file names" {
+    let cases = [
+        ("V1__one.sql", "V|1|one"), ("V1_2__a_b.sql", "V|1.2|a b"), ("V1.2__a.SQL", "V|1.2|a"),
+        ("V1__a__b.sql", "V|1|a  b"), ("V2__.sql", "V|2|"), ("V2.sql", "V|2|"),
+        ("R__view.sql", "R|view"), ("R__é.sql", "R|é"), ("R.sql", "R|"),
+        ("B1__base.sql", "unsupported"), ("V1__x.sh", "unsupported"), ("V1__x.py", "unsupported"), ("R__x.ps1", "unsupported"),
+        ("beforeMigrate.sql", "unsupported"), ("afterMigrate__x.sql", "unsupported"), ("afterMigrateError.sql", "unsupported"),
+        ("createSchema.sql", "unsupported"), ("afterInfoOperationFinish.sql", "unsupported"), ("beforeMigrate.sh", "unsupported"),
+        ("V-1__x.sql", "unsupported"),
+        ("V1a__x.sql", "warned"), ("V__x.sql", "warned"), ("V3_no_separator.sql", "warned"), ("v1__x.sql", "warned"),
+        ("R1__x.sql", "warned"), ("U1__x.sql", "warned"),
+        ("notes.txt", "ignored"), ("loose.sql", "ignored"), (".sql", "ignored"), ("é.sql", "ignored"), ("README.md", "ignored"),
+        ("deploy.sh", "ignored"), ("Views.sql", "ignored"), ("beforehand.sql", "ignored"), ("V1__x.sql.conf", "ignored"), ("", "ignored"),
+    ]
+    for c in cases { std.test.assert_eq(c.0, described(c.0), c.1) }
+}
+
+test "parsing any file name never traps" {
+    verify.property(seed: 12, trials: 500) { mut t =>
+        let name = t.utf8(12)
+        let _ = described("$name.sql")
+        let _ = described("V$name")
+        described(name).len() > 0
+    }
+}
+
+// --- checksums ---
+
+test "checksums ignore line endings and a leading BOM only" {
+    assert bloodway.checksum.of("123456789") == -873187034
+    assert bloodway.checksum.of("") == 0
+    let want = bloodway.checksum.of("a b;\nc é;\n")
+    for same in ["a b;\r\nc é;\r\n", "a b;\rc é;\r", "a b;\nc é;", "\n\na b;\n\nc é;\n\n", "\u{feff}a b;\nc é;\n"] {
+        assert bloodway.checksum.of(same) == want
+    }
+    assert bloodway.checksum.of("a b; \nc é;\n") != want
+    assert bloodway.checksum.of("a b;\n\u{feff}c é;\n") != want
+}
+
+test "a checksum equals the CRC32 of the text without line endings" {
+    verify.property(seed: 13, trials: 300) { mut t =>
+        let text = "x${t.ascii(80)}"
+        let flat = text.replace("\n", "").replace("\r", "")
+        bloodway.checksum.of(text) == std.hash.crc32(flat).to_i32()
+    }
+}
+
+// --- placeholders ---
+
+priv fn replaced(text: str) -> str {
+    let values: Map<str, str> = Map.new()
+    values.insert("who", "ann")
+    values.insert("empty", "")
+    values.insert("nested", r"${who}")
+    values.insert("flyway:table", "h")
+    try { bloodway.placeholders.replace(text, values)? } catch { bloodway.placeholders.Undefined { name } => "undefined $name" }
+}
+
+test "placeholders" {
+    let cases = [
+        (r"${who} ${WHO}", "ann ann"), (r"-- ${who}é${who}", "-- annéann"), (r"a${empty}b", "ab"), (r"${nested}", r"${who}"),
+        (r"${flyway:table}", "h"), (r"$ $1 {who} $who", r"$ $1 {who} $who"), (r"$$${who}$$", r"$$ann$$"), (r"$${who}", r"$${who}"),
+        (r"${nope}", "undefined nope"), (r"${who", "undefined who"), (r"${", "undefined "), ("$", "$"), ("é$", "é$"), ("", ""),
+    ]
+    for c in cases { std.test.assert_eq(c.0, replaced(c.0), c.1) }
+}
+
+test "text without placeholders is unchanged" {
+    verify.property(seed: 14, trials: 300) { mut t =>
+        let text = t.utf8(40).replace("{", "(")
+        replaced(text) == text
+    }
+}
+
+// --- splitting ---
+
+priv fn pieces(sql: str) -> str {
+    try {
+        let out = ""
+        for s in bloodway.splitter.split(sql)? {
+            if out.len() > 0 { out.push(" | ") }
+            out.push("${s.line}:${s.text}")
+            if !s.transactional { out.push(" !") }
+        }
+        out
+    } catch { e => bloodway.splitter.Error.message(e) }
+}
+
+test "splits only at real statement ends" {
+    let cases = [
+        ("", ""), (";;\n;", ""), ("-- only a comment", ""), ("a;b", "1:a | 1:b"), ("a;\n\n-- c\nb;\n", "1:a | 4:b"),
+        ("/* x; /* y; */ z; */ a -- t;\n;b", "1:a -- t;\n | 2:b"),
+        ("'a;b';'it''s;';x", "1:'a;b' | 1:'it''s;' | 1:x"),
+        (r"'a\';b", r"1:'a\' | 1:b"), (r"E'a\';b';c", r"1:E'a\';b' | 1:c"), (r"e'a\\';c", r"1:e'a\\' | 1:c"),
+        (r"some'a\';c", r"1:some'a\' | 1:c"),
+        ("\"a;\"\"b\";c", "1:\"a;\"\"b\" | 1:c"),
+        (r"$$a;b$$;c", r"1:$$a;b$$ | 1:c"), (r"$t$a;$$;$x$;$t$;c", r"1:$t$a;$$;$x$;$t$ | 1:c"),
+        (r"a$b$c;d$b$", r"1:a$b$c | 1:d$b$"), (r"select $1;select $2", r"1:select $1 | 1:select $2"),
+        ("rule (a;b);c", "1:rule (a;b) | 1:c"),
+        ("f begin atomic a;case when b then c end;d;end;e", "1:f begin atomic a;case when b then c end;d;end | 1:e"),
+        ("f begin atomic select case when a then case when b then c end end;end;e", "1:f begin atomic select case when a then case when b then c end end;end | 1:e"),
+        ("f begin atomic select x.end;select \"q\".case;end;e", "1:f begin atomic select x.end;select \"q\".case;end | 1:e"),
+        ("begin;a;end;b", "1:begin | 1:a | 1:end | 1:b"),
+        ("\u{feff}a;é;日本", "1:a | 1:é | 1:日本"),
+        ("a;\r\nb;\r\n", "1:a | 2:b"), ("a;  b  ", "1:a | 1:b"),
+        ("'open;\nb", "1:'open;\nb"), (r"$$open;", r"1:$$open;"), ("a);b", "1:a) | 1:b"),
+        ("a;\n(b;", "line 2: statement ends inside a parenthesis or BEGIN ATOMIC block"),
+        ("a;\n/* b", "line 2: this /* comment is never closed"),
+    ]
+    for c in cases { std.test.assert_eq(c.0, pieces(c.0), c.1) }
+}
+
+test "finds statements that can't run in a transaction" {
+    for sql in [
+        "create index concurrently i on t(a)", "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS i ON t(a)", "drop /* x */ index\nconcurrently i",
+        "VACUUM", "vacuum full t", "VACUUM (ANALYZE) t", "reindex database d", "REINDEX (VERBOSE) SCHEMA s", "ALTER SYSTEM SET a = 1", "create database d",
+        "drop tablespace t", "discard all", "CREATE SUBSCRIPTION s CONNECTION 'x'",
+    ] { std.test.assert_eq(sql, pieces(sql), "1:$sql !") }
+    for sql in [
+        "create index i on t(a)", "reindex table concurrently t", "discard temp", "alter type t add value 'x'", "select 'vacuum'", "\"vacuum\"", "analyze",
+        "create table concurrently_x ()", "explain create index concurrently i on t(a)",
+    ] { std.test.assert_eq(sql, pieces(sql), "1:$sql") }
+}
+
+test "COPY FROM STDIN is refused, other COPY is not" {
+    for sql in ["copy t from stdin", "COPY s.t (a, b) FROM STDIN WITH (FORMAT csv)", "COPY \"T\" FROM stdin;\n1\n\\."] {
+        std.test.assert_eq(sql, pieces(sql), "line 1: COPY ... FROM STDIN is not supported")
+    }
+    for sql in ["copy t from '/x'", "copy t to stdout", "select 'copy t from stdin'"] { std.test.assert_eq(sql, pieces(sql), "1:$sql") }
+}
+
+test "mixed files name the statement that differs" {
+    let mix = bloodway.splitter.split("set a = 1;\nvacuum;")?
+    let got = try { "${bloodway.splitter.in_transaction(mix)?}" } catch { e => bloodway.splitter.Error.message(e) }
+    assert got.starts_with("line 2: the file mixes")
+    assert bloodway.splitter.in_transaction(bloodway.splitter.split("vacuum; vacuum")?)? == false
+    assert bloodway.splitter.in_transaction(bloodway.splitter.split("")?)?
+}
+
+test "error positions count characters and give the file's line" {
+    let s = bloodway.splitter.split("a;\nselect 'é',\n  nope;")?
+    assert s[1].line == 2
+    assert bloodway.splitter.line_at(s[1], 1) == 2
+    assert bloodway.splitter.line_at(s[1], 12) == 2
+    assert bloodway.splitter.line_at(s[1], 15) == 3
+    assert bloodway.splitter.line_at(s[1], 999) == 3
+}
+
+/// A statement whose every `;` is quoted, commented or nested.
+priv fn random_statement(mut t: std.Tape) -> str {
+    let parts = [
+        "word", "'a;b'", "'it''s;'", r"E'\';'", "\"q;\"\"q\"", r"$$x;'$$", r"$t$;$$;$t$", "/* ;/*;*/' */", "-- ;'\n", "(a;b)", "1.5", "é", r"$1", "x.end",
+        "begin atomic a;case when b then c end;end", "e'\\\\'",
+    ]
+    let out = "s"
+    for _ in 0..(1 + t.pick(6)) { out.push(" ${parts[t.pick(parts.len())]}") }
+    out
+}
+
+test "joining statements with semicolons and splitting them again gives the same statements" {
+    verify.property(seed: 15, trials: 1000) { mut t =>
+        let want = [random_statement(mut t) for _ in 0..(1 + t.pick(5))]
+        let got = try { bloodway.splitter.split(std.text.join(want, "\n;\n"))? } catch { bloodway.splitter.Error.CopyFromStdin(_) | bloodway.splitter.Error.UnclosedComment(_) | bloodway.splitter.Error.Unfinished(_) | bloodway.splitter.Error.Mixed(_) => [] }
+        let same = got.len() == want.len()
+        for i in 0..std.num.min(got.len(), want.len()) { same = same && got[i].text.trim() == want[i].trim() }
+        same
+    }
+}
+
+test "splitting any text never traps and keeps statements in order" {
+    verify.property(seed: 16, trials: 1000) { mut t =>
+        let bits = ["'", "\"", "$", r"$$", ";", "/*", "*/", "--", "\n", "(", ")", "\\", "E'", "é", "a", " ", "begin atomic ", "end ", ".", "1", "\r"]
+        let sql = ""
+        for _ in 0..t.pick(30) { sql.push(bits[t.pick(bits.len())]) }
+        let got = try { bloodway.splitter.split(sql)? } catch { bloodway.splitter.Error.CopyFromStdin(_) | bloodway.splitter.Error.UnclosedComment(_) | bloodway.splitter.Error.Unfinished(_) | bloodway.splitter.Error.Mixed(_) => [] }
+        let from: u64 = 0
+        let ok = true
+        for s in got {
+            let at = sql.find_from(s.text, from) ?? sql.len() + 1
+            ok = ok && at <= sql.len() && s.text.len() > 0
+            from = at + s.text.len()
+            if !ok { break }
+        }
+        ok
+    }
+}

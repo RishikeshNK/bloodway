@@ -1,0 +1,17 @@
+/// Flyway's checksum: CRC32 of the UTF-8 text without its BOM and line endings, as a signed number.
+namespace bloodway.checksum
+
+pub const BOM: str = "\u{feff}"
+
+pub fn of(text: str) -> i32 {
+    let bytes: [u8] = text
+    let crc: u32 = 0
+    let from: u64 = if text.starts_with(BOM) { BOM.len() } else { 0 }
+    for i in from..bytes.len() {
+        if bytes[i] == '\n' || bytes[i] == '\r' {
+            crc = std.hash.crc32_from(crc, bytes[from..i])
+            from = i + 1
+        }
+    }
+    std.hash.crc32_from(crc, bytes[from..]).to_i32()
+}

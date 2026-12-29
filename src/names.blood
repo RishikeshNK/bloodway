@@ -1,0 +1,72 @@
+/// Decides what a file in a migration folder is, from its name alone.
+namespace bloodway.names
+
+pub enum Name {
+    Versioned { version: bloodway.version.Version, description: str },
+    Repeatable { description: str },
+    /// Flyway would run this file but bloodway can't, so no command may go ahead.
+    Unsupported { why: str },
+    /// Flyway skips this file too. `warning` is set when the name looks like a mistake.
+    Ignored { warning: str },
+}
+
+priv const SCRIPTS: str = "script migrations are not supported"
+priv const BAD_NAME: str = "not a migration name; expected V<version>__<description>.sql or R__<description>.sql"
+priv const SCRIPT_SUFFIXES: [str; 6] = [".cmd", ".bat", ".ps1", ".py", ".sh", ".bash"]
+
+/// SQL files with these names are callbacks. Those for `clean` and `undo` never fire here.
+priv const CALLBACKS: [str; 11] = [
+    "Migrate", "EachMigrate", "EachMigrateStatement", "MigrateApplied", "Repeatables", "Versioned",
+    "Validate", "Baseline", "Repair", "Info", "Connect",
+]
+
+priv fn is_callback(name: str) -> bool {
+    if name == "createSchema" || name == "beforeCreateSchema" { return true }
+    let event = name.strip_prefix("before") ?? (name.strip_prefix("after") ?? "")
+    let base = event.strip_suffix("Error") ?? (event.strip_suffix("OperationFinish") ?? event.clone())
+    for c in CALLBACKS {
+        if base == c { return true }
+    }
+    false
+}
+
+priv fn has_suffix(file: str, suffix: str) -> bool {
+    file.len() >= suffix.len() && file.is_char_boundary(file.len() - suffix.len())
+        && std.text.eq_ignore_ascii_case(file[(file.len() - suffix.len())..], suffix)
+}
+
+pub fn parse(file: str) -> Name {
+    let script = false
+    let stem = ""
+    if has_suffix(file, ".sql") {
+        stem = file[..(file.len() - 4)].clone()
+    } else {
+        for s in SCRIPT_SUFFIXES {
+            if has_suffix(file, s) {
+                script = true
+                stem = file[..(file.len() - s.len())].clone()
+            }
+        }
+        if !script { return .Ignored("") }
+    }
+    let separator = stem.find("__") ?? stem.len()
+    let head = stem[..separator].clone()
+    let description = stem[std.num.min(separator + 2, stem.len())..].clone().replace("_", " ")
+    if is_callback(head) { return .Unsupported("callbacks are not supported") }
+    if head == "R" {
+        return if script { .Unsupported(SCRIPTS) } else { .Repeatable(description) }
+    }
+    for prefix in ["V", "B", "U"] {
+        if !head.starts_with(prefix) { continue }
+        let number = head[1..].clone()
+        if bloodway.version.Version.parse(number) is .Some(version) {
+            if prefix == "U" { return .Ignored("undo migrations never run") }
+            if script { return .Unsupported(SCRIPTS) }
+            if prefix == "B" { return .Unsupported("baseline migration files are not supported") }
+            return .Versioned { version: version.clone(), description }
+        }
+        if number.starts_with("-") || number.starts_with("+") { return .Unsupported("signed version numbers are not supported") }
+        if !script && prefix == "V" && number.len() > 0 && std.text.is_ascii_digit(std.text.byte(number, 0)) { return .Ignored(BAD_NAME) }
+    }
+    .Ignored(if !script && separator < stem.len() { BAD_NAME } else { "" })
+}

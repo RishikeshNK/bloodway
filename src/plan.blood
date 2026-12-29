@@ -1,0 +1,301 @@
+/// Compares the migration files with the history table and decides each one's state, what is wrong,
+/// and what to run next. A port of Flyway 13.12's MigrationInfoServiceImpl and MigrationInfoImpl.
+namespace bloodway.plan
+
+/// A migration file.
+pub struct Migration {
+    /// `.None` for a repeatable migration.
+    pub version: Option<bloodway.version.Version>,
+    pub description: str,
+    /// Path below its location, as stored in the history table.
+    pub script: str,
+    /// Full path, for messages and `info`.
+    pub path: str,
+    /// Of a repeatable migration's text after placeholders are replaced.
+    pub checksum: i32,
+    /// Of the file as it is. Flyway accepts either for a repeatable migration.
+    pub raw_checksum: i32,
+}
+
+/// A row of the history table.
+pub struct Applied {
+    pub rank: i64,
+    pub version: Option<bloodway.version.Version>,
+    pub description: str,
+    /// SQL, SCHEMA, BASELINE, DELETE, or something only Flyway writes.
+    pub kind: str,
+    pub script: str,
+    pub checksum: Option<i32>,
+    pub installed_by: str,
+    pub installed_on: str,
+    pub execution_ms: i64,
+    pub success: bool,
+}
+
+@derive(Copy, Eq)
+pub enum State {
+    Pending, BelowBaseline, BaselineIgnored, Ignored, Baseline, Success, Failed, OutOfOrder,
+    Missing, FailedMissing, Future, FailedFuture, Outdated, Superseded, Deleted,
+}
+
+/// One line of `info`: a file, a history row, or both. The numbers index the lists given to `rows`.
+@derive(Copy)
+pub struct Row { pub file: Option<u64>, pub applied: Option<u64>, pub state: State }
+
+pub fn State.name(s: State) -> str {
+    match s {
+        .Pending => "Pending", .BelowBaseline => "Below Baseline", .BaselineIgnored => "Ignored (Baseline)",
+        .Ignored => "Ignored", .Baseline => "Baseline", .Success => "Success", .Failed => "Failed",
+        .OutOfOrder => "Out of Order", .Missing => "Missing", .FailedMissing => "Failed (Missing)",
+        .Future => "Future", .FailedFuture => "Failed (Future)", .Outdated => "Outdated",
+        .Superseded => "Superseded", .Deleted => "Deleted",
+    }
+}
+
+/// SCHEMA, BASELINE and DELETE rows are written by the tool and have no file.
+pub fn Applied.is_synthetic(a: Applied) -> bool { a.kind == "SCHEMA" || a.kind == "BASELINE" || a.kind == "DELETE" }
+
+pub fn Applied.matches_checksum(a: Applied, m: Migration) -> bool {
+    a.checksum is .Some(c) && (c == m.checksum || c == m.raw_checksum)
+}
+
+/// Whether both are the same version, or both are the repeatable migration with the same description.
+priv fn same_migration(a: Option<bloodway.version.Version>, a_name: str, b: Option<bloodway.version.Version>, b_name: str) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x == y,
+        (.None, .None) => a_name == b_name,
+        _ => false,
+    }
+}
+
+/// Puts files in the order they run, or names the ones that claim the same version or description.
+pub fn sort(mut files: Vec<Migration>) fails { Duplicate } {
+    files.sort_by { a, b =>
+        match (a.version, b.version) {
+            (.Some(x), .Some(y)) => std.Ord.cmp(x, y),
+            (.Some(_), .None) => Ordering.Less,
+            (.None, .Some(_)) => Ordering.Greater,
+            (.None, .None) => std.text.cmp(a.description, b.description),
+        }
+    }
+    for i in 1..files.len() {
+        let a = files.get_view(i - 1)
+        let b = files.get_view(i)
+        if a is .Some(x) && b is .Some(y) && same_migration(x.version, x.description, y.version, y.description) {
+            let what = if x.version is .Some(v) { "migration with version ${v.text}" } else { "repeatable migration with description ${x.description}" }
+            fail Duplicate { message: "Found more than one $what\n-> ${x.path}\n-> ${y.path}" }
+        }
+    }
+}
+
+pub struct Duplicate { pub message: str }
+
+/// `files` are sorted by `sort`; `history` is ordered by rank.
+pub fn rows(files: Vec<Migration>, history: Vec<Applied>, out_of_order: bool) -> Vec<Row> {
+    let deleted = Vec.filled(history.len(), false)
+    let late = Vec.filled(history.len(), false)
+    let baseline: u64 = history.len()
+    let newest: u64 = history.len()
+    for i in 0..history.len() {
+        if history[i].kind == "DELETE" && history[i].success {
+            for back in 0..i {
+                let j = i - 1 - back
+                if !history[j].is_synthetic() && !deleted[j]
+                    && same_migration(history[j].version, history[j].description, history[i].version, history[i].description)
+                {
+                    deleted[j] = true
+                    break
+                }
+            }
+        }
+        if history[i].kind == "BASELINE" && history[i].version is .Some(v) {
+            if baseline == history.len() || is_newer(v, history[baseline].version) { baseline = i }
+        }
+    }
+    for i in 0..history.len() {
+        if history[i].version is .Some(v) && !is_hidden(history[i]) {
+            if newest < history.len() && !is_newer(v, history[newest].version) {
+                late[i] = true
+            } else if !deleted[i] && history[i].kind != "DELETE" {
+                newest = i
+            }
+        }
+    }
+    let last_applied: Option<bloodway.version.Version> = if newest < history.len() { history[newest].version.clone() } else { .None }
+    let last_baseline: Option<bloodway.version.Version> = if baseline < history.len() { history[baseline].version.clone() } else { .None }
+    let last_file: Option<bloodway.version.Version> = .None
+    for f in files { if f.version is .Some(v) { last_file = .Some(v.clone()) } }
+
+    let below: Vec<Row> = []
+    let done: Vec<Row> = []
+    let todo: Vec<Row> = []
+    let is_done = Vec.filled(files.len(), false)
+    let latest: Map<str, i64> = Map.new()
+    for a in history { if a.version is .None { latest.insert(a.description.clone(), a.rank) } }
+    let by_version: Map<str, u64> = Map.new()
+    for i in 0..files.len() { by_version.insert(file_key(files[i].version, files[i].description), i) }
+
+    for i in 0..history.len() {
+        let a = history.get_view(i)
+        let .Some(h) = a else { continue }
+        if is_hidden(h) { continue }
+        let repeatable = h.version is .None
+        let is_latest = !repeatable || (latest.get_cloned_str(h.description) ?? h.rank) == h.rank
+        let file: Option<u64> = if repeatable || h.kind == "SQL" { by_version.get_cloned(file_key(h.version, h.description)) } else { .None }
+        let current = file is .Some(f) && (!repeatable || h.matches_checksum(files[f]))
+        if file is .Some(f) && !deleted[i] && h.kind != "DELETE" && is_latest && current { is_done[f] = true }
+        let state: State = if deleted[i] {
+            .Deleted
+        } else if h.kind == "DELETE" {
+            .Success
+        } else if h.kind == "BASELINE" {
+            .Baseline
+        } else if h.kind == "SCHEMA" {
+            if h.success { .Success } else { .Failed }
+        } else if file is .None && is_latest {
+            let missing = match (h.version, last_file) {
+                (.Some(v), .Some(last)) => v < last,
+                (.Some(_), .None) => false,
+                (.None, _) => true,
+            }
+            if missing { if h.success { .Missing } else { .FailedMissing } }
+            else if h.success { .Future } else { .FailedFuture }
+        } else if !h.success {
+            .Failed
+        } else if !is_latest {
+            .Superseded
+        } else if !current {
+            .Outdated
+        } else if late[i] {
+            .OutOfOrder
+        } else {
+            .Success
+        }
+        done.push(Row { file, applied: .Some(i), state })
+    }
+    for i in 0..files.len() {
+        if is_done[i] { continue }
+        let state: State = .Pending
+        if files[i].version is .Some(v) {
+            if last_baseline is .Some(b) && v < b { state = .BelowBaseline }
+            else if last_baseline is .Some(b) && v == b { state = .BaselineIgnored }
+            else if last_applied is .Some(l) && v < l && !out_of_order { state = .Ignored }
+        }
+        let row = Row { file: .Some(i), applied: .None, state }
+        if state == State.BelowBaseline || state == State.BaselineIgnored { below.push(row) } else { todo.push(row) }
+    }
+    for r in done { below.push(r) }
+    for r in todo { below.push(r) }
+    below
+}
+
+priv fn is_newer(v: bloodway.version.Version, than: Option<bloodway.version.Version>) -> bool {
+    than is .Some(t) && v > t
+}
+
+/// Flyway marks the deleted version's own row instead of listing the DELETE row.
+priv fn is_hidden(a: Applied) -> bool { a.version is .Some(_) && a.kind == "DELETE" && a.success }
+
+/// The same for equal versions, so 1.0 finds 1.
+priv fn file_key(version: Option<bloodway.version.Version>, description: str) -> str {
+    if version is .Some(v) { v.key() } else { "R$description" }
+}
+
+/// Index of the newest applied version, which `info` shows as the schema version.
+pub fn current_version(rows: Vec<Row>, history: Vec<Applied>) -> Option<bloodway.version.Version> {
+    let best: Option<bloodway.version.Version> = .None
+    for r in rows {
+        if r.applied is .Some(i) && r.state != State.Deleted && history[i].kind != "DELETE" && history[i].version is .Some(v) {
+            let better = if best is .Some(b) { v > b } else { true }
+            if better { best = .Some(v.clone()) }
+        }
+    }
+    best
+}
+
+/// What `migrate` runs, in order.
+pub fn pending(rows: Vec<Row>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for r in rows { if r.state == State.Pending && r.file is .Some(f) { out.push(f) } }
+    out
+}
+
+/// Flyway cuts long names to fit their columns, counting in UTF-16 units.
+pub fn short_description(text: str) -> str { shorten(text, 200, "", "...") }
+
+pub fn short_script(text: str) -> str { shorten(text, 1000, "...", "") }
+
+priv fn shorten(text: str, max: u64, before: str, after: str) -> str {
+    let out = before.clone()
+    let units: u64 = 0
+    for c in std.text.chars(text) {
+        if units >= before.len() && units < max - after.len() { out.push_char(c) }
+        units += if c > 0xffff { 2 } else { 1 }
+    }
+    if units <= max { return text.clone() }
+    out.push(after)
+    out
+}
+
+priv struct Mismatch { what: str, id: str, applied: str, resolved: str }
+
+priv fn Mismatch.text(m: Mismatch) -> str {
+    "Migration ${m.what} mismatch for migration ${m.id}\n-> Applied to database : ${m.applied}\n-> Resolved locally    : ${m.resolved}\nEither revert the changes to the migration, or run repair to update the schema history."
+}
+
+/// Everything `validate` complains about, in Flyway's words. `migrate` ignores pending migrations.
+pub fn problems(rows: Vec<Row>, files: Vec<Migration>, history: Vec<Applied>, ignore_pending: bool) -> Vec<str> {
+    let last_baseline: Option<bloodway.version.Version> = .None
+    for a in history {
+        if a.kind == "BASELINE" && a.version is .Some(v) && (last_baseline is .None || is_newer(v, last_baseline)) { last_baseline = .Some(v.clone()) }
+    }
+    let out: Vec<str> = []
+    for r in rows {
+        let problem = problem(r, files, history, last_baseline, ignore_pending)
+        if problem.len() > 0 { out.push(problem) }
+    }
+    out
+}
+
+priv fn problem(r: Row, files: Vec<Migration>, history: Vec<Applied>, last_baseline: Option<bloodway.version.Version>, ignore_pending: bool) -> str {
+    let version: Option<bloodway.version.Version> = .None
+    let description = ""
+    if r.file is .Some(f) {
+        version = files[f].version.clone()
+        description = files[f].description.clone()
+    }
+    if r.applied is .Some(i) {
+        version = history[i].version.clone()
+        description = history[i].description.clone()
+    }
+    let id = if version is .Some(v) { v.text.clone() } else { description.clone() }
+    let kind = if version is .Some(_) { "" } else { "repeatable " }
+    match r.state {
+        .Failed | .FailedMissing => {
+            let what = if version is .Some(_) { "migration to version $id ($description)" } else { "repeatable migration: $id" }
+            return "Detected failed $what.\nPlease remove any half-completed changes then run repair to fix the schema history."
+        }
+        .Ignored => return "Detected resolved migration not applied to database: $id.\nTo ignore this migration, set -ignoreMigrationPatterns='*:ignored'. To allow executing this migration, set -outOfOrder=true.",
+        .Pending => return if ignore_pending { "" } else { "Detected resolved ${kind}migration not applied to database: $id.\nTo fix this error, either run migrate, or set -ignoreMigrationPatterns='*:pending'." },
+        .Outdated if !ignore_pending => return "Detected outdated resolved repeatable migration that should be re-applied to database: $id.\nRun migrate to execute this migration.",
+        .Deleted | .Future | .FailedFuture | .BelowBaseline | .BaselineIgnored => return "",
+        _ => (),
+    }
+    let .Some(i) = r.applied else { return "" }
+    let .Some(f) = r.file else {
+        if history[i].is_synthetic() || r.state == State.Superseded { return "" }
+        return "Detected applied migration not resolved locally: $id.\nIf you removed this migration intentionally, run repair to mark the migration as deleted."
+    }
+    if history[i].kind == "DELETE" { return "" }
+    if version is .Some(v) && last_baseline is .Some(b) && !(v > b) { return "" }
+    let which = if version is .Some(_) { "version $id" } else { history[i].script.clone() }
+    if history[i].kind != "SQL" { return Mismatch { what: "type", id: which, applied: history[i].kind.clone(), resolved: "SQL" }.text() }
+    let check_sum = version is .Some(_) || (ignore_pending && r.state != State.Outdated && r.state != State.Superseded)
+    if check_sum && !history[i].matches_checksum(files[f]) {
+        let was = if history[i].checksum is .Some(c) { "$c" } else { "null" }
+        return Mismatch { what: "checksum", id: which, applied: was, resolved: "${files[f].checksum}" }.text()
+    }
+    let now = short_description(files[f].description)
+    if now != history[i].description { return Mismatch { what: "description", id: which, applied: history[i].description.clone(), resolved: now }.text() }
+    ""
+}
