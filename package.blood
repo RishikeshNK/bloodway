@@ -3,13 +3,9 @@ Package {
     version: "0.1.0"
     entry: "bloodway.probe.main"
     toolchain: "0.0.26"
-    deps: [
-        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
-        Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
-    ]
+    deps: [Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }]
     grants: [
-        Grant { via: ["sql.pg", "sql"], caps: [.Clock] }
-        Grant { via: ["sql.pg", "tls"], caps: [.Fs] }
+        Grant { via: ["pg", "tls"], caps: [.Fs] }
         Grant { via: ["pg", "tls.io"], caps: [.Fs, .Net] }
     ]
 }

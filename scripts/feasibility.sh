@@ -1,5 +1,5 @@
 #!/bin/bash
-# Step 1: print tool versions, then run the sql.pg probe against a throwaway cluster.
+# Step 1: print tool versions, then run the pg probe against a throwaway cluster.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
