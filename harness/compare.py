@@ -3,7 +3,8 @@
 
   harness/compare.py record            run Flyway and save its results in harness/fixtures/
   harness/compare.py check             run Flyway and bloodway, compare everything
-  options: -k TEXT (only cases containing TEXT), --tool CMD (default ./bloodway)
+  options: -k TEXT (only cases containing TEXT), --tool CMD (default ./bloodway),
+           --quick (check bloodway alone against the saved results, without running Flyway)
 
 `check` runs every case with bloodway alone, then twice more with the tools taking turns after each
 migrate, once starting with each. All must match Flyway alone, and Flyway must match its fixture.
@@ -125,14 +126,16 @@ def record(name):
     return []
 
 
-def check(name, tool):
-    want = run_case(name, "flyway", [FLYWAY])
+def check(name, tool, quick):
     fixture = FIXTURES / (name + ".json")
+    saved = json.loads(fixture.read_text()) if fixture.exists() else []
     problems = []
-    if not fixture.exists() or fixture.read_text() != to_text(want):
-        problems.append((name, "Flyway no longer matches its fixture (run `record` and review)", []))
+    want = saved if quick else run_case(name, "flyway", [FLYWAY])
+    drift = differences(saved, want)
+    if drift:
+        problems.append((name, "Flyway no longer matches its fixture (run `record` and review)", drift))
     plans = [("tool alone", [tool])]
-    if sum(c.startswith("migrate") for c, _ in CASES[name]) and len(CASES[name]) > 1:
+    if not quick and sum(c.startswith("migrate") for c, _ in CASES[name]) and len(CASES[name]) > 1:
         plans += [("flyway then tool", [FLYWAY, tool]), ("tool then flyway", [tool, FLYWAY])]
     for i, (label, tools) in enumerate(plans):
         got = run_case(name, "plan%d" % i, tools)
@@ -148,6 +151,7 @@ def main():
     p.add_argument("mode", choices=["record", "check"])
     p.add_argument("-k", default="")
     p.add_argument("--tool", default=str(ROOT / "bloodway"))
+    p.add_argument("--quick", action="store_true")
     a = p.parse_args()
     names = [n for n in CASES if a.k in n]
     if not names:
@@ -155,7 +159,7 @@ def main():
     if a.mode == "check" and not shutil.which(shlex.split(a.tool)[0]):
         sys.exit("tool not found: %s (build bloodway first)" % a.tool)
     FIXTURES.mkdir(exist_ok=True)
-    job = record if a.mode == "record" else lambda n: check(n, a.tool)
+    job = record if a.mode == "record" else lambda n: check(n, a.tool, a.quick)
     failed = 0
     with ThreadPoolExecutor(max(2, (os.cpu_count() or 4) * 2 // 3)) as pool:
         for name, problems in zip(names, pool.map(job, names)):

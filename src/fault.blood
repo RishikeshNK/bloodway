@@ -1,0 +1,9 @@
+/// The one failure type for anything the user has to fix.
+namespace bloodway.fault
+
+pub struct Fault { pub message: str }
+
+/// `text` without the database password, which a statement or server message might repeat.
+pub fn hide(text: str, password: str) -> str {
+    if password == "" { text.clone() } else { text.replace(password, "********") }
+}

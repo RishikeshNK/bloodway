@@ -1,0 +1,220 @@
+/// The schema history table and the queries around it, matching what Flyway 13.12 creates and writes.
+namespace bloodway.history
+
+/// Where the history lives and who is connected.
+pub struct Home {
+    pub schema: str,
+    pub table: str,
+    /// Every schema bloodway manages. Includes `schema`.
+    pub schemas: Vec<str>,
+    pub database: str,
+    /// The role and search_path a migration starts with, whatever the one before it did.
+    pub role: str,
+    pub search_path: str,
+}
+
+/// Quotes a name the way Flyway does.
+priv fn quoted(name: str) -> str { "\"${name.replace("\"", "\"\"")}\"" }
+
+pub fn Home.qualified(h: Home) -> str { "${quoted(h.schema)}.${quoted(h.table)}" }
+
+priv fn Home.quoted_schemas(h: Home, names: Vec<str>) -> str {
+    std.text.join([quoted(n) for n in names], ",")
+}
+
+/// Runs one query with bound text parameters and returns its rows as text.
+pub fn ask(mut c: pg.Conn, sql: str, params: Vec<str>) -> Vec<Vec<Option<str>>>
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, std.Malformed }
+{
+    let bound = [pg.Param.text(p) for p in params]
+    let result = c.query(sql, bound, 0, .None)?
+    let out: Vec<Vec<Option<str>>> = []
+    for row in result.rows {
+        let cells: Vec<Option<str>> = []
+        for cell in row {
+            if cell is .Some(bytes) { cells.push(.Some(bytes.to_str()?)) } else { cells.push(.None) }
+        }
+        out.push(cells)
+    }
+    out
+}
+
+/// The first column of the first row, or "" for NULL or no rows.
+priv fn ask_one(mut c: pg.Conn, sql: str, params: Vec<str>) -> str needs { std.sys.Net, std.sys.Poll } fails { pg.Error, std.Malformed } {
+    let rows = ask(mut c, sql, params)?
+    if rows.len() == 0 { return "" }
+    rows[0][0].clone() ?? ""
+}
+
+pub fn find_home(mut c: pg.Conn, config: bloodway.config.Config) -> Home
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, std.Malformed, bloodway.fault.Fault }
+{
+    let facts = ask(mut c, "SELECT current_schema(), current_database(), current_user, current_setting('search_path')", [])?
+    let schema = config.default_schema.clone()
+    if schema == "" && config.schemas.len() > 0 { schema = config.schemas[0].clone() }
+    if schema == "" { schema = facts[0][0].clone() ?? "" }
+    if schema == "" { fail bloodway.fault.Fault { message: "no current schema: the search_path names none that exists. Set -defaultSchema" } }
+    let schemas: Vec<str> = []
+    if !config.schemas.contains(schema) { schemas.push(schema.clone()) }
+    for s in config.schemas { schemas.push(s.clone()) }
+    Home {
+        schema, schemas, table: config.table.clone(), database: facts[0][1].clone() ?? "", role: facts[0][2].clone() ?? "",
+        search_path: facts[0][3].clone() ?? "",
+    }
+}
+
+pub fn Home.exists(h: Home, mut c: pg.Conn) -> bool needs { std.sys.Net, std.sys.Poll } fails { pg.Error, std.Malformed } {
+    let sql = "SELECT count(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r', 'p')"
+    ask_one(mut c, sql, [h.schema.clone(), h.table.clone()])? != "0"
+}
+
+pub fn has_schema(mut c: pg.Conn, name: str) -> bool needs { std.sys.Net, std.sys.Poll } fails { pg.Error, std.Malformed } {
+    ask_one(mut c, "SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname = $1", [name.clone()])? != "0"
+}
+
+/// Rows above rank `after`, oldest first.
+pub fn Home.read(h: Home, mut c: pg.Conn, after: i64) -> Vec<bloodway.plan.Applied>
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, std.Malformed, bloodway.fault.Fault }
+{
+    let columns = "installed_rank, version, description, type, script, checksum, installed_by, to_char(installed_on, 'YYYY-MM-DD HH24:MI:SS'), execution_time, success"
+    let rows = ask(mut c, "SELECT $columns FROM ${h.qualified()} WHERE installed_rank > $after ORDER BY installed_rank", [])?
+    let out: Vec<bloodway.plan.Applied> = []
+    for r in rows {
+        let text = [cell.clone() ?? "" for cell in r]
+        let version: Option<bloodway.version.Version> = .None
+        if r[1] is .Some(v) {
+            version = bloodway.version.Version.parse(v)
+            if version is .None { fail bloodway.fault.Fault { message: "the history table holds a version bloodway can't read: \"$v\"" } }
+        }
+        let kind = text[3].clone()
+        if kind == "SQL_BASELINE" || kind.starts_with("UNDO_") {
+            fail bloodway.fault.Fault { message: "the history table has a $kind row (${text[4]}), which bloodway does not support" }
+        }
+        let checksum: Option<i32> = .None
+        if r[5] is .Some(n) { checksum = .Some(number(n)?.to_i32()) }
+        out.push(bloodway.plan.Applied {
+            rank: number(text[0])?, version, description: text[2].clone(), kind, script: text[4].clone(), checksum,
+            installed_by: text[6].clone(), installed_on: text[7].clone(), execution_ms: number(text[8])?, success: text[9] == "t",
+        })
+    }
+    out
+}
+
+priv fn number(text: str) -> i64 fails { bloodway.fault.Fault } {
+    std.text.parse_i64(text) ?? { fail bloodway.fault.Fault { message: "the history table holds \"$text\" where a number belongs" } }
+}
+
+/// A row about to be written; `rank` and `installed_by` complete it.
+pub struct Entry {
+    pub version: Option<str>,
+    pub description: str,
+    pub kind: str,
+    pub script: str,
+    pub checksum: Option<i32>,
+    pub execution_ms: i64,
+    pub success: bool,
+}
+
+pub fn Home.add(h: Home, mut c: pg.Conn, rank: i64, e: Entry) needs { std.sys.Net, std.sys.Poll } fails { pg.Error, std.Malformed } {
+    let version = if e.version is .Some(v) { "$1" } else { "NULLIF($1, '')" }
+    let checksum = if e.checksum is .Some(n) { "$n" } else { "NULL" }
+    let sql = "INSERT INTO ${h.qualified()} (installed_rank, version, description, type, script, checksum, installed_by, execution_time, success) VALUES ($rank, $version, $$2, $$3, $$4, $checksum, $$5, ${e.execution_ms}, ${e.success})"
+    let _ = ask(mut c, sql, [
+        e.version.clone() ?? "", bloodway.plan.short_description(e.description), e.kind.clone(), bloodway.plan.short_script(e.script), h.role.clone(),
+    ])?
+}
+
+/// Names of managed schemas that hold tables, types or functions that no extension owns.
+priv fn Home.non_empty(h: Home, mut c: pg.Conn) -> Vec<str> needs { std.sys.Net, std.sys.Poll } fails { pg.Error, std.Malformed } {
+    let sql = r"SELECT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        LEFT JOIN pg_catalog.pg_depend d ON d.objid = c.oid AND d.deptype = 'e'
+        WHERE n.nspname = $1 AND d.objid IS NULL AND c.relkind IN ('r', 'v', 'S', 't')
+      UNION ALL
+        SELECT 1 FROM pg_catalog.pg_type t JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
+        LEFT JOIN pg_catalog.pg_depend d ON d.objid = t.oid AND d.deptype = 'e'
+        WHERE n.nspname = $1 AND d.objid IS NULL AND t.typcategory NOT IN ('A', 'C')
+      UNION ALL
+        SELECT 1 FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+        LEFT JOIN pg_catalog.pg_depend d ON d.objid = p.oid AND d.deptype = 'e'
+        WHERE n.nspname = $1 AND d.objid IS NULL)"
+    let out: Vec<str> = []
+    for s in h.schemas { if ask_one(mut c, sql, [s.clone()])? == "t" { out.push(s.clone()) } }
+    out
+}
+
+/// Creates missing schemas and the history table, in one transaction. Returns the schemas it created.
+/// Refuses if a schema already holds objects that no history explains.
+pub fn Home.create(h: Home, mut c: pg.Conn) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, std.Malformed, bloodway.fault.Fault }
+{
+    let missing: Vec<str> = []
+    for s in h.schemas { if !has_schema(mut c, s)? { missing.push(s.clone()) } }
+    if missing.len() == 0 {
+        let full = h.non_empty(mut c)?
+        if full.len() > 0 {
+            fail bloodway.fault.Fault { message: "Found non-empty schema(s) ${h.quoted_schemas(full)} but no schema history table ${h.qualified()}" }
+        }
+    }
+    let q = h.qualified()
+    let sql = "BEGIN;\n"
+    for s in missing { sql.push("CREATE SCHEMA ${quoted(s)};\n") }
+    sql.push("CREATE TABLE $q (\n    \"installed_rank\" INT NOT NULL,\n    \"version\" VARCHAR(50),\n    \"description\" VARCHAR(200) NOT NULL,\n")
+    sql.push("    \"type\" VARCHAR(20) NOT NULL,\n    \"script\" VARCHAR(1000) NOT NULL,\n    \"checksum\" INTEGER,\n    \"installed_by\" VARCHAR(100) NOT NULL,\n")
+    sql.push("    \"installed_on\" TIMESTAMP NOT NULL DEFAULT now(),\n    \"execution_time\" INTEGER NOT NULL,\n    \"success\" BOOLEAN NOT NULL\n);\n")
+    sql.push("ALTER TABLE $q ADD CONSTRAINT ${quoted("${h.table}_pk")} PRIMARY KEY (\"installed_rank\");\n")
+    sql.push("CREATE INDEX ${quoted("${h.table}_s_idx")} ON $q (\"success\");\n")
+    let _ = c.simple_query(sql)?
+    if missing.len() > 0 {
+        h.add(mut c, 0, Entry {
+            version: .None, description: "<< Flyway Schema Creation >>", kind: "SCHEMA", script: h.quoted_schemas(missing), checksum: .None,
+            execution_ms: 0, success: true,
+        })?
+    }
+    let _ = c.simple_query("COMMIT")?
+    missing
+}
+
+/// The advisory lock Flyway takes for this table: a fixed number plus Java's `hashCode` of its quoted name.
+pub fn Home.lock_key(h: Home) -> i64 {
+    let hash: u32 = 0
+    for c in std.text.chars(h.qualified()) {
+        let code: u32 = c
+        if code > 0xffff {
+            hash = hash.wrapping_mul(31).wrapping_add(0xd800 + ((code - 0x10000) >> 10))
+            code = 0xdc00 + ((code - 0x10000) & 0x3ff)
+        }
+        hash = hash.wrapping_mul(31).wrapping_add(code)
+    }
+    let magic: i64 = (0x46 << 40) + (0x6c << 32) + (0x79 << 24) + (0x77 << 16) + (0x61 << 8) + 0x79
+    magic + hash.to_i32().to_i64()
+}
+
+/// Takes the lock for this session, trying once a second like Flyway. Negative `retries` never gives up.
+pub fn Home.lock(h: Home, mut c: pg.Conn, retries: i64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { pg.Error, std.Malformed, bloodway.fault.Fault }
+{
+    let left = retries
+    while ask_one(mut c, "SELECT pg_catalog.pg_try_advisory_lock(${h.lock_key()})", [])? != "t" {
+        if left == 0 {
+            fail bloodway.fault.Fault { message: "another migration run still holds the lock on ${h.qualified()} after $retries retries; raise -lockRetryCount to wait longer" }
+        }
+        if left == retries { std.sys.Stdio.eprintln("Waiting for another migration run to release the lock on ${h.qualified()} ...") }
+        left -= 1
+        std.sys.Clock.sleep(std.time.Duration { ns: 1000000000 })
+    }
+}
+
+pub fn Home.unlock(h: Home, mut c: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { pg.Error, std.Malformed } {
+    let _ = ask(mut c, "SELECT pg_catalog.pg_advisory_unlock(${h.lock_key()})", [])?
+}
+
+/// Puts back the role and search_path the connection began with, the home schema first in the path.
+pub fn Home.reset(h: Home, mut c: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { pg.Error, std.Malformed } {
+    let _ = c.simple_query("SET ROLE ${quoted(h.role)}")?
+    let path = h.search_path.clone()
+    if path != h.schema && !path.starts_with("${h.schema},") {
+        path = if path == "" { quoted(h.schema) } else { "${quoted(h.schema)},$path" }
+    }
+    let _ = ask(mut c, "SELECT pg_catalog.set_config('search_path', $$1, false)", [path])?
+}

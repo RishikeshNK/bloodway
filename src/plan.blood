@@ -15,6 +15,10 @@ pub struct Migration {
     pub checksum: i32,
     /// Of the file as it is. Flyway accepts either for a repeatable migration.
     pub raw_checksum: i32,
+    /// The SQL. A repeatable migration's placeholders are already replaced.
+    pub text: str = "",
+    /// `executeInTransaction` from the file's `.conf`, if it has one.
+    pub in_transaction: Option<bool> = .None,
 }
 
 /// A row of the history table.
@@ -69,7 +73,7 @@ priv fn same_migration(a: Option<bloodway.version.Version>, a_name: str, b: Opti
 }
 
 /// Puts files in the order they run, or names the ones that claim the same version or description.
-pub fn sort(mut files: Vec<Migration>) fails { Duplicate } {
+pub fn sort(mut files: Vec<Migration>) fails { bloodway.fault.Fault } {
     files.sort_by { a, b =>
         match (a.version, b.version) {
             (.Some(x), .Some(y)) => std.Ord.cmp(x, y),
@@ -83,12 +87,10 @@ pub fn sort(mut files: Vec<Migration>) fails { Duplicate } {
         let b = files.get_view(i)
         if a is .Some(x) && b is .Some(y) && same_migration(x.version, x.description, y.version, y.description) {
             let what = if x.version is .Some(v) { "migration with version ${v.text}" } else { "repeatable migration with description ${x.description}" }
-            fail Duplicate { message: "Found more than one $what\n-> ${x.path}\n-> ${y.path}" }
+            fail bloodway.fault.Fault { message: "Found more than one $what\n-> ${x.path}\n-> ${y.path}" }
         }
     }
 }
-
-pub struct Duplicate { pub message: str }
 
 /// `files` are sorted by `sort`; `history` is ordered by rank.
 pub fn rows(files: Vec<Migration>, history: Vec<Applied>, out_of_order: bool) -> Vec<Row> {

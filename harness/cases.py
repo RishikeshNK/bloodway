@@ -186,4 +186,23 @@ CREATE TABLE last_one (case_ text DEFAULT CASE WHEN true THEN 'x;' ELSE 'y' END)
     "non_empty_schema": [("sql: CREATE TABLE old (id int)", BASE), INFO, VALIDATE, MIGRATE],
     "search_path_leak": [("migrate", {"V1__s.sql": "CREATE SCHEMA other;\nSET search_path TO other;\n" + T % "one", "V2__two.sql": T % "two"}), INFO],
     "role_leak": [("migrate", {"V1__r.sql": "GRANT CREATE ON SCHEMA public TO pg_monitor;\nSET ROLE pg_monitor;\n" + T % "one", "V2__two.sql": T % "two"}), INFO],
+
+    # --- more of the above ---
+    "vacuum_fails": [("migrate", dict(BASE, **{"V3__v.sql": "VACUUM nope;\n"})), INFO, VALIDATE],
+    "vacuum_fails_session_lock": [(SESSION_LOCK, dict(BASE, **{"V3__v.sql": "VACUUM nope;\n"})), INFO, (SESSION_LOCK, {})],
+    "drop_index_concurrently": [("migrate", {"V1__one.sql": T % "one", "V2__i.sql": "CREATE INDEX i ON one (note);\n",
+                                             "V3__d.sql": "DROP INDEX CONCURRENTLY i;\n", "V4__d.sql": "DROP INDEX CONCURRENTLY i;\n"}), INFO],
+    "hidden_and_undo_files": [("migrate", {".h/V1__a.sql": T % "a", ".V2__b.sql": T % "b", "V3__c.sql": T % "c", "U3__c.sql": "DROP TABLE c;\n"}), INFO, VALIDATE],
+    "toml_config": [("migrate", {"../flyway.toml": '[flyway]\ntable = "tt"\noutOfOrder = true\n[flyway.placeholders]\nName = "x"\n',
+                                 "V1__one.sql": T % "one", "V3__three.sql": T % "${name}"}), ("migrate", {"V2__two.sql": T % "two"}), INFO, VALIDATE],
+    "script_config_forces_transaction": [("migrate", {"V1__one.sql": T % "one", "V2__v.sql": "VACUUM one;\n", "V2__v.sql.conf": "# why\nexecuteInTransaction = true\n"}), INFO],
+    "domain_types_and_rules": [("migrate", {"V1__x.sql": T % "one" + "CREATE DOMAIN pos AS int CHECK (VALUE > 0);\nCREATE TABLE lg (n int);\n"
+        "CREATE RULE r AS ON DELETE TO one DO ALSO (INSERT INTO lg VALUES (1); INSERT INTO lg VALUES (2));\nDELETE FROM one;\n"}), INFO],
+    "schemas_one_exists": [("sql: CREATE SCHEMA b", {}), ("migrate -schemas=a,b", {"V1__one.sql": T % "one"}), ("info -schemas=a,b", {})],
+    "default_schema_not_listed": [("migrate -defaultSchema=a -schemas=b,c", {"V1__one.sql": T % "one"}), ("info -defaultSchema=a -schemas=b,c", {})],
+    "extension_only_schema": [("sql: CREATE EXTENSION pg_trgm", {}), ("migrate", {"V1__one.sql": T % "one"}), INFO],
+    "history_only_view_blocks": [("sql: CREATE VIEW v AS SELECT 1", {}), ("migrate", {"V1__one.sql": T % "one"}), INFO],
+    "settings_leak_between_files": [("migrate", {"V1__one.sql": T % "one" + "SET statement_timeout = '7s';\n",
+        "V2__two.sql": "CREATE TABLE two AS SELECT current_setting('statement_timeout') AS v;\n"})],
+    "failed_row_from_before": [(SESSION_LOCK, dict(BASE, **{"V3__v.sql": "VACUUM nope;\n"})), ("migrate", {"V3__v.sql": "VACUUM one;\n", "V4__x.sql": T % "x"}), INFO],
 }

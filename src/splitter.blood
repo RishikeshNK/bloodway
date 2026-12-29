@@ -13,20 +13,19 @@ pub struct Statement {
 }
 
 @derive(Copy, Eq)
-pub enum Error {
-    CopyFromStdin { line: u64 },
-    UnclosedComment { line: u64 },
-    Unfinished { line: u64 },
-    Mixed { line: u64 },
-}
+pub enum Kind { CopyFromStdin, UnclosedComment, Unfinished, Mixed }
+
+@derive(Copy)
+pub struct Error { pub kind: Kind, pub line: u64 }
 
 pub fn Error.message(e: Error) -> str {
-    match e {
-        .CopyFromStdin(line) => "line $line: COPY ... FROM STDIN is not supported",
-        .UnclosedComment(line) => "line $line: this /* comment is never closed",
-        .Unfinished(line) => "line $line: statement ends inside a parenthesis or BEGIN ATOMIC block",
-        .Mixed(line) => "line $line: the file mixes statements that can and can't run in a transaction; move this one to its own migration",
+    let what = match e.kind {
+        .CopyFromStdin => "COPY ... FROM STDIN is not supported",
+        .UnclosedComment => "this /* comment is never closed",
+        .Unfinished => "statement ends inside a parenthesis or BEGIN ATOMIC block",
+        .Mixed => "the file mixes statements that can and can't run in a transaction; move this one to its own migration",
     }
+    "line ${e.line}: $what"
 }
 
 /// Flyway looks at no more than this many keywords to decide what a statement is.
@@ -160,7 +159,7 @@ pub fn split(text: str) -> Vec<Statement> fails { Error } {
             continue
         }
         if c == '/' && next == '*' {
-            at = comment_end(s, at + 2) ?? { fail Error.UnclosedComment(line + newlines(s[counted..at])) }
+            at = comment_end(s, at + 2) ?? { fail Error { kind: .UnclosedComment, line: line + newlines(s[counted..at]) } }
             continue
         }
         if c == ';' && parens <= 0 && blocks == 0 {
@@ -198,7 +197,7 @@ pub fn split(text: str) -> Vec<Statement> fails { Error } {
                     keywords.push(word)
                     for k in NOT_IN_TRANSACTION { if keywords == k { transactional = false } }
                     if !transactional && keywords.starts_with("CREATE") && keywords.ends_with("CONCURRENTLY") { waits_for_others = true }
-                    if keywords.starts_with("COPY ") && keywords.ends_with(" FROM STDIN") { fail Error.CopyFromStdin(line) }
+                    if keywords.starts_with("COPY ") && keywords.ends_with(" FROM STDIN") { fail Error { kind: .CopyFromStdin, line: line } }
                 }
             }
             at = past
@@ -217,7 +216,7 @@ pub fn split(text: str) -> Vec<Statement> fails { Error } {
         }
     }
     if start is .Some(from) {
-        if parens > 0 || blocks > 0 { fail Error.Unfinished(line) }
+        if parens > 0 || blocks > 0 { fail Error { kind: .Unfinished, line: line } }
         out.push(Statement { text: text[from..].trim_end(), line, transactional, waits_for_others })
     }
     out
@@ -226,7 +225,7 @@ pub fn split(text: str) -> Vec<Statement> fails { Error } {
 /// Whether the whole script can run in a transaction. Flyway refuses a mix of both kinds.
 pub fn in_transaction(statements: Vec<Statement>) -> bool fails { Error } {
     for st in statements {
-        if st.transactional != statements[0].transactional { fail Error.Mixed(st.line) }
+        if st.transactional != statements[0].transactional { fail Error { kind: .Mixed, line: st.line } }
     }
     statements.len() == 0 || statements[0].transactional
 }

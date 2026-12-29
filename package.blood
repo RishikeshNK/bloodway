@@ -1,9 +1,9 @@
 Package {
     name: "bloodway"
     version: "0.1.0"
-    entry: "bloodway.probe.main"
+    entry: "bloodway.main.main"
     toolchain: "0.0.26"
-    deps: [Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }]
+    deps: [Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }, Dep { name: "toml", source: .Blood }]
     test_deps: [Dep { name: "verify", source: .Blood }]
     grants: [
         Grant { via: ["pg", "tls"], caps: [.Fs] }

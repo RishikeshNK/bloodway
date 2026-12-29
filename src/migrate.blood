@@ -1,0 +1,104 @@
+/// Runs pending migrations.
+namespace bloodway.migrate
+
+/// A migration that failed, with everything needed to find the bad line.
+pub struct Broken { pub message: str }
+
+/// Fails if a pending file holds something bloodway can't run, before the database is touched.
+/// Other mistakes surface when their migration is reached, as in Flyway.
+pub fn check_supported(files: Vec<bloodway.plan.Migration>, pending: Vec<u64>, values: Map<str, str>) fails { bloodway.fault.Fault } {
+    for i in pending {
+        // An undefined placeholder is one of the mistakes left for later.
+        let text = sql_of(files[i], values) ?? files[i].text.clone()
+        try { let _ = bloodway.splitter.split(text)? } catch {
+            e => if e.kind == bloodway.splitter.Kind.CopyFromStdin || e.kind == bloodway.splitter.Kind.UnclosedComment {
+                fail bloodway.fault.Fault { message: "${files[i].path}: ${e.message()}" }
+            }
+        }
+    }
+}
+
+priv fn sql_of(m: bloodway.plan.Migration, values: Map<str, str>) -> str fails { bloodway.fault.Fault } {
+    if m.version is .None { m.text.clone() } else { bloodway.files.fill(m.text, m.path, values)? }
+}
+
+/// Runs one migration on `work` and records it with `rank`. `main` holds the lock.
+pub fn run(m: bloodway.plan.Migration, rank: i64, home: bloodway.history.Home, config: bloodway.config.Config, values: Map<str, str>, mut main: pg.Conn, mut work: pg.Conn)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { pg.Error, std.Malformed, bloodway.fault.Fault, Broken }
+{
+    let statements: Vec<bloodway.splitter.Statement> = []
+    let in_transaction = true
+    try {
+        statements = bloodway.splitter.split(sql_of(m, values)?)?
+        in_transaction = m.in_transaction ?? bloodway.splitter.in_transaction(statements)?
+    } catch {
+        bloodway.splitter.Error { kind, line } => fail bloodway.fault.Fault { message: "${m.path}: ${bloodway.splitter.Error { kind, line }.message()}" }
+        _ => ?
+    }
+    home.reset(mut work)?
+    let start = std.sys.Clock.now()
+    let entry = bloodway.history.Entry {
+        version: if m.version is .Some(v) { Option.Some(v.text.clone()) } else { Option<str>.None }, description: m.description.clone(), kind: "SQL",
+        script: m.script.clone(), checksum: .Some(m.checksum), execution_ms: 0, success: true,
+    }
+    if in_transaction { let _ = work.simple_query("BEGIN")? }
+    let waits = false
+    for s in statements {
+        waits = waits || s.waits_for_others
+        // The script may have ended the transaction itself; like the Java driver, start another.
+        if in_transaction && work.tx_status() == pg.TxStatus.Idle { let _ = work.simple_query("BEGIN")? }
+        try { let _ = work.simple_query(s.text)? } catch {
+            pg.Error.Server(e) => {
+                if work.tx_status() != pg.TxStatus.Idle { let _ = work.simple_query("ROLLBACK") ?? [] }
+                // Flyway leaves a failed row only when nothing was rolled back and it held a session lock.
+                // With its default lock CREATE INDEX CONCURRENTLY never finishes, so that has no Flyway result to copy.
+                if !in_transaction && (!config.transactional_lock || waits) {
+                    entry.success = false
+                    entry.execution_ms = elapsed_ms(start)
+                    home.add(mut main, rank, entry)?
+                }
+                fail Broken { message: explain(m, s, e, in_transaction) }
+            }
+            _ => ?
+        }
+        for n in work.drain_notices() { std.sys.Stdio.eprintln(bloodway.fault.hide("${n.severity}: ${n.message}", config.db.password)) }
+    }
+    entry.execution_ms = elapsed_ms(start)
+    if !in_transaction {
+        home.add(mut main, rank, entry)?
+        return
+    }
+    if work.tx_status() == pg.TxStatus.Idle { let _ = work.simple_query("BEGIN")? }
+    try {
+        // The script may have switched to a role that can't write the history table.
+        let _ = work.simple_query("SET LOCAL SESSION AUTHORIZATION DEFAULT")?
+        let _ = work.simple_query("SET LOCAL ROLE \"${home.role.replace("\"", "\"\"")}\"")?
+        home.add(mut work, rank, entry)?
+        let _ = work.simple_query("COMMIT")?
+    } catch {
+        pg.Error.Server(e) => {
+            if work.tx_status() != pg.TxStatus.Idle { let _ = work.simple_query("ROLLBACK") ?? [] }
+            fail Broken { message: "${title(m)} failed when it was committed, and was rolled back\n  file:      ${m.path}\n${details(e)}" }
+        }
+        _ => ?
+    }
+}
+
+priv fn elapsed_ms(start: u64) -> i64 needs { std.sys.Clock } { ((std.sys.Clock.now() - start) / 1000000).to_i64() }
+
+pub fn title(m: bloodway.plan.Migration) -> str {
+    if m.version is .Some(v) { "migration to version ${v.text} - ${m.description}" } else { "repeatable migration ${m.description}" }
+}
+
+priv fn details(e: pg.ServerError) -> str {
+    let out = "  error:     ${e.severity} ${e.code}: ${e.message}"
+    if e.detail != "" { out.push("\n  detail:    ${e.detail}") }
+    if e.hint != "" { out.push("\n  hint:      ${e.hint}") }
+    out
+}
+
+priv fn explain(m: bloodway.plan.Migration, s: bloodway.splitter.Statement, e: pg.ServerError, rolled_back: bool) -> str {
+    let line = bloodway.splitter.line_at(s, e.position.to_u64())
+    let after = if rolled_back { "failed and was rolled back" } else { "failed; it ran outside a transaction, so earlier statements in the file took effect" }
+    "${title(m)} $after\n  file:      ${m.path}\n  line:      $line\n  statement: ${s.text.trim()}\n${details(e)}"
+}

@@ -1,0 +1,100 @@
+/// Finds and reads migration files.
+namespace bloodway.files
+
+pub struct Found { pub migrations: Vec<bloodway.plan.Migration>, pub warnings: Vec<str> }
+
+/// Every migration under `locations`, in the order they run. `values` are the placeholders, needed
+/// because a repeatable migration's checksum covers its text after they are replaced.
+pub fn find(locations: Vec<str>, values: Map<str, str>) -> Found needs { std.sys.Fs } fails { bloodway.fault.Fault } {
+    let out = Found { migrations: [], warnings: [] }
+    for root in roots(locations)? {
+        let real = std.sys.Fs.resolve(root) ?? ""
+        if real == "" || !is_dir(real) {
+            out.warnings.push("location filesystem:$root is not a directory; skipping it")
+            continue
+        }
+        walk(mut out, real, "", [], values)?
+    }
+    bloodway.plan.sort(mut out.migrations)?
+    out
+}
+
+/// Directory paths without duplicates or folders inside other locations, which would find files twice.
+priv fn roots(locations: Vec<str>) -> Vec<str> fails { bloodway.fault.Fault } {
+    let paths: Vec<str> = []
+    for l in locations {
+        let path = l.clone()
+        if l.starts_with("filesystem:") { path = l[11..].clone() } else if l.contains(":") {
+            fail bloodway.fault.Fault { message: "location \"$l\" is not supported; only filesystem: locations are" }
+        }
+        if path.contains("*") || path.contains("?") { fail bloodway.fault.Fault { message: "location \"$l\": wildcards are not supported" } }
+        paths.push(std.path.normalize(path))
+    }
+    paths.sort()
+    let kept: Vec<str> = []
+    for p in paths {
+        let inside = false
+        for k in kept { inside = inside || k == "." && !p.starts_with("/") && !p.starts_with("..") || "$p/".starts_with("$k/") }
+        if !inside { kept.push(p.clone()) }
+    }
+    kept
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(path) ?? { return false }
+    let stat = std.sys.Fs.stat(real) ?? { return false }
+    stat.kind == std.sys.FileKind.Dir
+}
+
+/// `below` is the path under the location root, "" or ending in "/". `parents` stops symlink loops.
+priv fn walk(mut out: Found, root: str, below: str, parents: Vec<str>, values: Map<str, str>) needs { std.sys.Fs } fails { bloodway.fault.Fault } {
+    let dir = std.path.join(root, below)
+    let real = std.sys.Fs.resolve(dir) ?? dir.clone()
+    if parents.contains(real) { fail bloodway.fault.Fault { message: "$dir: symbolic links form a loop" } }
+    let line = parents.clone()
+    line.push(real)
+    let entries = std.sys.Fs.list(dir) ?? { fail bloodway.fault.Fault { message: "cannot read directory $dir" } }
+    for e in entries {
+        let path = std.path.join(root, "$below${e.name}")
+        if e.kind == std.sys.FileKind.Dir || e.kind == std.sys.FileKind.Symlink && is_dir(path) {
+            if !e.name.starts_with(".") { walk(mut out, root, "$below${e.name}/", line, values)? }
+            continue
+        }
+        match bloodway.names.parse(e.name) {
+            .Ignored(why) => if why != "" { out.warnings.push("ignoring $path: $why") },
+            .Unsupported(why) => fail bloodway.fault.Fault { message: "$path: $why" },
+            .Versioned { version, description } => out.migrations.push(load(path, "$below${e.name}", .Some(version.clone()), description, values)?),
+            .Repeatable(description) => out.migrations.push(load(path, "$below${e.name}", .None, description, values)?),
+        }
+    }
+}
+
+priv fn load(path: str, script: str, version: Option<bloodway.version.Version>, description: str, values: Map<str, str>) -> bloodway.plan.Migration
+    needs { std.sys.Fs } fails { bloodway.fault.Fault }
+{
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail bloodway.fault.Fault { message: "cannot read $path" }
+        std.Malformed { .. } => fail bloodway.fault.Fault { message: "$path is not valid UTF-8" }
+    }
+    let raw_checksum = bloodway.checksum.of(text)
+    if version is .None { text = fill(text, path, values)? }
+    let conf = "$path.conf"
+    let in_transaction: Option<bool> = .None
+    if std.sys.Fs.exists(conf) ?? false {
+        let rules = std.sys.Fs.read_text(conf) ?? { fail bloodway.fault.Fault { message: "cannot read $conf" } }
+        in_transaction = bloodway.config.script_config(rules, conf)?
+    }
+    bloodway.plan.Migration {
+        checksum: if version is .None { bloodway.checksum.of(text) } else { raw_checksum }, raw_checksum,
+        version: version.clone(), description: description.clone(), script: script.clone(), path: path.clone(), text, in_transaction,
+    }
+}
+
+/// `text` with its placeholders replaced, `${flyway:filename}` included.
+pub fn fill(text: str, path: str, values: Map<str, str>) -> str fails { bloodway.fault.Fault } {
+    let all = values.clone()
+    all.insert("flyway:filename", std.path.file_name(path) ?? path.clone())
+    try { bloodway.placeholders.replace(text, all)? } catch {
+        bloodway.placeholders.Undefined { name } => fail bloodway.fault.Fault { message: "$path: no value for placeholder $${$name}" }
+    }
+}

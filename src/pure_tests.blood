@@ -136,7 +136,7 @@ priv fn pieces(sql: str) -> str {
             if !s.transactional { out.push(" !") }
         }
         out
-    } catch { e => bloodway.splitter.Error.message(e) }
+    } catch { e => e.message() }
 }
 
 test "splits only at real statement ends" {
@@ -184,7 +184,7 @@ test "COPY FROM STDIN is refused, other COPY is not" {
 
 test "mixed files name the statement that differs" {
     let mix = bloodway.splitter.split("set a = 1;\nvacuum;")?
-    let got = try { "${bloodway.splitter.in_transaction(mix)?}" } catch { e => bloodway.splitter.Error.message(e) }
+    let got = try { "${bloodway.splitter.in_transaction(mix)?}" } catch { e => e.message() }
     assert got.starts_with("line 2: the file mixes")
     assert bloodway.splitter.in_transaction(bloodway.splitter.split("vacuum; vacuum")?)? == false
     assert bloodway.splitter.in_transaction(bloodway.splitter.split("")?)?
@@ -213,7 +213,7 @@ priv fn random_statement(mut t: std.Tape) -> str {
 test "joining statements with semicolons and splitting them again gives the same statements" {
     verify.property(seed: 15, trials: 1000) { mut t =>
         let want = [random_statement(mut t) for _ in 0..(1 + t.pick(5))]
-        let got = try { bloodway.splitter.split(std.text.join(want, "\n;\n"))? } catch { bloodway.splitter.Error.CopyFromStdin(_) | bloodway.splitter.Error.UnclosedComment(_) | bloodway.splitter.Error.Unfinished(_) | bloodway.splitter.Error.Mixed(_) => [] }
+        let got = try { bloodway.splitter.split(std.text.join(want, "\n;\n"))? } catch { bloodway.splitter.Error { .. } => [] }
         let same = got.len() == want.len()
         for i in 0..std.num.min(got.len(), want.len()) { same = same && got[i].text.trim() == want[i].trim() }
         same
@@ -225,7 +225,7 @@ test "splitting any text never traps and keeps statements in order" {
         let bits = ["'", "\"", "$", r"$$", ";", "/*", "*/", "--", "\n", "(", ")", "\\", "E'", "é", "a", " ", "begin atomic ", "end ", ".", "1", "\r"]
         let sql = ""
         for _ in 0..t.pick(30) { sql.push(bits[t.pick(bits.len())]) }
-        let got = try { bloodway.splitter.split(sql)? } catch { bloodway.splitter.Error.CopyFromStdin(_) | bloodway.splitter.Error.UnclosedComment(_) | bloodway.splitter.Error.Unfinished(_) | bloodway.splitter.Error.Mixed(_) => [] }
+        let got = try { bloodway.splitter.split(sql)? } catch { bloodway.splitter.Error { .. } => [] }
         let from: u64 = 0
         let ok = true
         for s in got {

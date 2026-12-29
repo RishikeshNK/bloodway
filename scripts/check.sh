@@ -1,7 +1,11 @@
 #!/bin/sh
-# Everything that must pass before a commit. The slower Flyway comparison is harness/compare.py check.
+# Everything that must pass before a commit. The full Flyway comparison is slower: harness/compare.py check.
 set -eu
 cd "$(dirname "$0")/.."
 blood check
-blood lint
+lint="$(blood lint)"
+echo "$lint"
+[ "$lint" = "ok: 0 lint findings" ]
 blood test
+scripts/build.sh
+harness/compare.py check --quick | grep -v '^ok '

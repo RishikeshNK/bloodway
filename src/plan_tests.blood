@@ -5,7 +5,7 @@ priv fn ver(word: str) -> Option<bloodway.version.Version> {
     if word == "R" { .None } else { bloodway.version.Version.parse(word) }
 }
 
-priv fn files(specs: Vec<str>) -> Vec<bloodway.plan.Migration> fails { std.Malformed, std.Overflow, bloodway.plan.Duplicate } {
+priv fn files(specs: Vec<str>) -> Vec<bloodway.plan.Migration> fails { std.Malformed, std.Overflow, bloodway.fault.Fault } {
     let out: Vec<bloodway.plan.Migration> = []
     for spec in specs {
         let w = spec.split(" ")
@@ -32,7 +32,7 @@ priv fn history(specs: Vec<str>) -> Vec<bloodway.plan.Applied> fails { std.Malfo
 }
 
 /// Each row as "version-or-R description State", joined with commas.
-priv fn states(f: Vec<str>, h: Vec<str>, out_of_order: bool) -> str fails { std.Malformed, std.Overflow, bloodway.plan.Duplicate } {
+priv fn states(f: Vec<str>, h: Vec<str>, out_of_order: bool) -> str fails { std.Malformed, std.Overflow, bloodway.fault.Fault } {
     let fs = files(f)?
     let hs = history(h)?
     let out: Vec<str> = []
@@ -75,11 +75,11 @@ test "schema, baseline and delete rows" {
 }
 
 test "two files for one version are an error naming both" {
-    let got = try { let _ = files(["1 a #1", "2 b #1", "1.0 c #1"])?; "" } catch { bloodway.plan.Duplicate { message } => message, _ => ? }
+    let got = try { let _ = files(["1 a #1", "2 b #1", "1.0 c #1"])?; "" } catch { bloodway.fault.Fault { message } => message, _ => ? }
     assert got.contains("/s/1 a") && got.contains("/s/1.0 c")
 }
 
-priv fn first_problem(f: Vec<str>, h: Vec<str>, ignore_pending: bool) -> str fails { std.Malformed, std.Overflow, bloodway.plan.Duplicate } {
+priv fn first_problem(f: Vec<str>, h: Vec<str>, ignore_pending: bool) -> str fails { std.Malformed, std.Overflow, bloodway.fault.Fault } {
     let fs = files(f)?
     let hs = history(h)?
     let all = bloodway.plan.problems(bloodway.plan.rows(fs, hs, false), fs, hs, ignore_pending)

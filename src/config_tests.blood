@@ -1,0 +1,129 @@
+/// Tests for reading and merging settings.
+namespace bloodway.config_tests
+
+/// Builds a config from flags, with defaults for what every run needs. Returns the error text on failure.
+priv fn problem(flags: Vec<str>, env: Vec<(str, str)>, toml_text: str) -> str {
+    try { let _ = config(flags, env, toml_text)?; "" } catch { e => e.message }
+}
+
+priv fn config(flags: Vec<str>, env: Vec<(str, str)>, toml_text: str) -> bloodway.config.Config fails { bloodway.fault.Fault } {
+    let merged: Map<str, str> = Map.new()
+    bloodway.config.add_toml(mut merged, toml_text, "flyway.toml")?
+    let _ = bloodway.config.add_env(mut merged, env)?
+    let args = bloodway.config.from_args(flags)?
+    for (key, value) in args.settings.entries() { merged.insert(key.clone(), value.clone()) }
+    bloodway.config.build(merged, args.allow_remote)?
+}
+
+priv const FILE: str = r#"
+[environments.default]
+url = "jdbc:postgresql://localhost/from_file"
+user = "file"
+password = "file-pw"
+schemas = ["a", "b"]
+[environments.dev]
+url = "jdbc:postgresql://localhost/dev"
+user = "dev"
+[flyway]
+locations = ["filesystem:sql", "filesystem:with,comma"]
+table = "file_table"
+outOfOrder = true
+[flyway.placeholders]
+Who = "file"
+n = 5
+[flyway.check]
+anything = 1
+"#
+
+test "flags beat variables, which beat the file" {
+    let c = config(["migrate"], [], FILE)?
+    assert c.table == "file_table" && c.db.database == "from_file" && c.db.user == "file" && c.out_of_order
+    assert c.locations.len() == 2 && c.locations[1] == "filesystem:with,comma"
+    assert c.schemas.len() == 2 && c.schemas[1] == "b"
+    assert (c.placeholders.get_cloned_str("who") ?? "") == "file" && (c.placeholders.get_cloned_str("n") ?? "") == "5"
+    let env: Vec<(str, str)> = [("FLYWAY_TABLE", "env_table"), ("FLYWAY_USER", "env"), ("FLYWAY_PLACEHOLDERS_WHO", "env"), ("FLYWAY_POSTGRESQL_TRANSACTIONAL_LOCK", "false"), ("PATH", "x")]
+    let c = config(["migrate"], env, FILE)?
+    assert c.table == "env_table" && c.db.user == "env" && c.db.password == "file-pw" && !c.transactional_lock
+    assert (c.placeholders.get_cloned_str("who") ?? "") == "env"
+    let c = config(["migrate", "-Table=flag", "-outOfOrder=FALSE", "-placeholders.WHO=a=b", "-locations=x, y", "-url=postgresql://localhost/flag"], env, FILE)?
+    assert c.table == "flag" && !c.out_of_order && c.locations[1] == "y" && c.db.database == "flag"
+    assert (c.placeholders.get_cloned_str("who") ?? "") == "a=b"
+}
+
+test "picks the named environment" {
+    let c = config(["info", "-environment=dev"], [], FILE)?
+    assert c.db.database == "dev" && c.db.user == "dev" && c.schemas.len() == 0 && c.environment == "dev"
+    assert problem(["info", "-environment=prod"], [], FILE).contains("\"prod\" is not configured")
+}
+
+test "refuses settings it would otherwise get wrong" {
+    let base: Vec<str> = ["migrate", "-url=postgresql://u@localhost/d", "-locations=sql"]
+    let cases = [
+        ("-nonsense=1", "unknown setting \"nonsense\""), ("-target=3", "\"target\" is not supported"), ("-mixed=true", "\"mixed\" is not supported"),
+        ("-cherryPick=2", "\"cherryPick\" is not supported"), ("-outOfOrder=yes", "must be true or false"), ("-lockRetryCount=x", "not a whole number"),
+        ("-table", "needs a value"), ("-table=", "\"table\" is empty"), ("clean", "unknown command \"clean\""), ("info", "one command"),
+        ("-baselineOnMigrate=true", "\"baselineOnMigrate\" is not supported"), ("-initSql=SELECT 1", "\"initSql\" is not supported"),
+    ]
+    for c in cases {
+        let flags = base.clone()
+        flags.push(c.0.clone())
+        let got = problem(flags, [], "")
+        assert got.contains(c.1)
+    }
+    for same in ["-target=latest", "-mixed=false", "-encoding=UTF-8", "-cleanDisabled=false", "-connectRetries=0"] {
+        let flags = base.clone()
+        flags.push(same.clone())
+        std.test.assert_eq(same, problem(flags, [], ""), "")
+    }
+    assert problem(base, [], "[flyway]\nnope = 1").contains("flyway.toml: unknown setting \"nope\"")
+    assert problem(base, [], "[flyway]\ntable = 1.5").contains("wrong type")
+    assert problem(base, [], "[environments.default]\npassword = \"$${env.X}\"").contains("resolvers")
+    assert problem(["migrate", "-locations=sql"], [], "").contains("no database URL")
+    assert problem(["migrate", "-url=postgresql://u@localhost/d"], [], "").contains("no migration locations")
+}
+
+test "database URLs" {
+    let c = bloodway.config.connection("jdbc:postgresql://localhost:5433/my%20db?user=u%40x&password=p%26w&ApplicationName=app&currentSchema=a,b%20c", "", "")?
+    assert c.host == "localhost" && c.port == 5433 && c.database == "my db" && c.user == "u@x" && c.password == "p&w" && c.application_name == "app"
+    assert c.options == r" -c search_path=a,b\ c" && c.sslmode == pg.SslMode.Disable
+    let c = bloodway.config.connection("postgres://me:s%3Acret@[::1]", "", "")?
+    assert c.host == "::1" && c.port == 5432 && c.database == "me" && c.password == "s:cret"
+    let c = bloodway.config.connection("postgresql://a:b@db.example.com/d", "x", "y")?
+    assert c.user == "x" && c.password == "y" && c.sslmode == pg.SslMode.Require
+    assert bloodway.config.connection("postgresql://a@h/d?sslmode=disable", "", "")?.sslmode == pg.SslMode.Disable
+}
+
+test "only this machine counts as local" {
+    for host in ["localhost", "LOCALHOST", "127.0.0.1", "127.9.8.7", "::1"] { assert bloodway.config.is_local(host) }
+    for host in ["127.evil.com", "127.0.0.1.evil.com", "localhost.evil.com", "10.0.0.1", "0.0.0.0", "example.com", "", "127.0.0", "1127.0.0.1", "127..0.1", "::", "127.0.0.x"] {
+        assert !bloodway.config.is_local(host)
+    }
+    assert problem(["info", "-url=postgresql://u:secret@db.example.com/d", "-locations=s"], [], "").contains("--allow-remote")
+    assert problem(["info", "--allow-remote", "-url=postgresql://u:secret@db.example.com/d", "-locations=s"], [], "") == ""
+}
+
+test "errors about settings never repeat a password" {
+    let secret = "hunter2"
+    let flags = [
+        "-url=postgresql://u:hunter2@db.example.com/d", "-url=postgresql//u:hunter2@localhost/d", "-url=postgresql://u:hunter2@localhost:port/d",
+        "-url=postgresql://u:hunter2%zz@localhost/d", "-url=postgresql://u:hunter2@localhost/d?x=hunter2", "-url=mysql://u:hunter2@localhost/d",
+        "-pasword=hunter2", "postgresql://u:hunter2@localhost/d", "--password=hunter2", "hunter2", "-url=postgresql://u:hunter2@a,b/d",
+        "-url=postgresql://localhost/d?password=hunter2",
+    ]
+    for f in flags {
+        let got = problem(["info", "-locations=s", f.clone()], [], "")
+        assert got != "" && !got.contains(secret)
+    }
+    for text in ["password = hunter2", "[environments.default]\npassword = \"hunter2", "[environments.default]\npassword = [\"hunter2\"]\nurl = 1", "[flyway]\npassword2 = \"hunter2\""] {
+        let got = problem(["info", "-locations=s"], [], text)
+        assert got != "" && !got.contains(secret)
+    }
+}
+
+test "script config files" {
+    assert (bloodway.config.script_config("# note\n\n executeInTransaction = false \r\nencoding=UTF-8", "f")? ?? true) == false
+    assert bloodway.config.script_config("", "f")? is .None
+    for bad in ["nope=1", "shouldExecute=false", "executeInTransaction=maybe", "encoding=latin1", "nope"] {
+        assert (try { let _ = bloodway.config.script_config(bad, "f")?; "" } catch { e => e.message }).starts_with("f: ")
+    }
+}

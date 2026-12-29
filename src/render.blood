@@ -1,0 +1,78 @@
+/// `info` as a table and as JSON.
+namespace bloodway.render
+
+priv const HEADINGS: [str; 6] = ["Category", "Version", "Description", "Type", "Installed On", "State"]
+
+/// One migration under the names Flyway's `info -outputType=json` uses.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Line {
+    pub category: str,
+    pub version: str,
+    pub description: str,
+    /// Called `type` in the output.
+    @std.Json(rename: "type")
+    pub kind: str,
+    pub installed_on: str,
+    pub state: str,
+    pub filepath: str,
+    pub installed_by: str,
+    pub execution_time: i64,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Info {
+    pub database: str,
+    pub schema_name: str,
+    pub schema_version: Option<str>,
+    pub migrations: Vec<Line>,
+}
+
+pub fn lines(rows: Vec<bloodway.plan.Row>, files: Vec<bloodway.plan.Migration>, history: Vec<bloodway.plan.Applied>) -> Vec<Line> {
+    let out: Vec<Line> = []
+    for r in rows {
+        let line = Line { category: "", version: "", description: "", kind: "SQL", installed_on: "", state: r.state.name(), filepath: "", installed_by: "", execution_time: 0 }
+        let version: Option<bloodway.version.Version> = .None
+        if r.file is .Some(f) {
+            version = files[f].version.clone()
+            line.description = files[f].description.clone()
+            line.filepath = files[f].path.clone()
+        }
+        if r.applied is .Some(i) {
+            version = history[i].version.clone()
+            line.description = history[i].description.clone()
+            line.kind = history[i].kind.clone()
+            line.installed_on = history[i].installed_on.clone()
+            line.installed_by = history[i].installed_by.clone()
+            line.execution_time = history[i].execution_ms
+        }
+        if version is .Some(v) {
+            line.category = "Versioned"
+            line.version = v.text.clone()
+        } else if line.kind != "SCHEMA" {
+            line.category = "Repeatable"
+        }
+        out.push(line)
+    }
+    out
+}
+
+pub fn table(lines: Vec<Line>) -> str {
+    let rows: Vec<Vec<str>> = [[h.clone() for h in HEADINGS]]
+    for l in lines {
+        rows.push([l.category.clone(), l.version.clone(), l.description.clone(), l.kind.clone(), l.installed_on.clone(), l.state.clone()])
+    }
+    let widths = std.text.column_widths(rows)
+    let rule = "+"
+    for w in widths { rule.push("${"-".repeat(w + 2)}+") }
+    let out = "$rule\n"
+    for n in 0..rows.len() {
+        out.push("|")
+        for i in 0..widths.len() { out.push(" ${rows[n][i]}${" ".repeat(widths[i] - std.text.str_width(rows[n][i]))} |") }
+        out.push("\n")
+        if n == 0 { out.push("$rule\n") }
+    }
+    out.push("$rule\n")
+    out
+}
