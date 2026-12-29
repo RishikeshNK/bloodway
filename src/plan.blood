@@ -82,6 +82,8 @@ pub fn sort(mut files: Vec<Migration>) fails { bloodway.fault.Fault } {
             (.None, .None) => std.text.cmp(a.description, b.description),
         }
     }
+    // The same file under two locations counts once.
+    files.dedup_by { a, b => same_migration(a.version, a.description, b.version, b.description) && a.script == b.script && a.raw_checksum == b.raw_checksum }
     for i in 1..files.len() {
         let x: view Migration = files[i - 1]
         let y: view Migration = files[i]
@@ -321,9 +323,9 @@ priv fn problem(r: Row, files: Vec<Migration>, history: Vec<Applied>, last_basel
     if version is .Some(v) && last_baseline is .Some(b) && !(v > b) { return "" }
     let which = if version is .Some(_) { "version $id" } else { history[i].script.clone() }
     if history[i].kind != "SQL" { return Mismatch { what: "type", id: which, applied: history[i].kind.clone(), resolved: "SQL" }.text() }
-    if version is .Some(_) && !history[i].matches_checksum(files[f]) {
-        let was = if history[i].checksum is .Some(c) { "$c" } else { "null" }
-        return Mismatch { what: "checksum", id: which, applied: was, resolved: "${files[f].checksum}" }.text()
+    // Flyway accepts a versioned row without a checksum.
+    if version is .Some(_) && history[i].checksum is .Some(was) && !history[i].matches_checksum(files[f]) {
+        return Mismatch { what: "checksum", id: which, applied: "$was", resolved: "${files[f].checksum}" }.text()
     }
     let now = short_description(files[f].description)
     if now != history[i].description { return Mismatch { what: "description", id: which, applied: history[i].description.clone(), resolved: now }.text() }

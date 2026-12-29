@@ -13,7 +13,7 @@ Compared after every step: success or failure, all history columns except instal
 execution_time, `pg_dump` of the schema plus user-table rows, and `info` output.
 Recorded for reference but not compared: `flyway_says`, Flyway's own error text.
 """
-import argparse, difflib, json, os, re, shlex, shutil, subprocess, sys
+import argparse, difflib, json, os, re, shlex, shutil, signal, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -49,13 +49,16 @@ def run_tool(tool, db, work, command):
     env = {"PATH": "/usr/bin:/bin", "HOME": str(work), "JAVA_ARGS": "-Duser.home=%s" % work,
            "REDGATE_DISABLE_TELEMETRY": "true", "FLYWAY_PASSWORD": os.environ["BW_PASSWORD"]}
     try:
-        p = subprocess.run(shlex.split(tool) + args, cwd=work, env=env, capture_output=True, text=True, timeout=60)
+        p = subprocess.Popen(shlex.split(tool) + args, cwd=work, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+        out, err = p.communicate(timeout=60)
     except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)  # Flyway is a wrapper script; its Java process would keep its locks
+        p.communicate()
         return False, "", "ERROR: timed out"
-    output = p.stdout + p.stderr
+    output = out + err
     if os.environ["BW_PASSWORD"] in output:
         raise SystemExit("PASSWORD LEAKED by %s %s" % (tool, command))
-    return p.returncode == 0, p.stdout, output
+    return p.returncode == 0, out, output
 
 
 def clean_text(text, db, work):

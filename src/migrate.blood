@@ -61,10 +61,11 @@ pub fn run(m: bloodway.plan.Migration, rank: i64, home: bloodway.history.Home, c
         // Text is always sent as UTF-8, so with any other setting the server would store garbage.
         if problem == "" && (work.server_param("client_encoding") ?? "UTF8") != "UTF8" { problem = "  error:     the script changed client_encoding; only UTF8 is supported" }
         if problem != "" {
-            if work.tx_status() != pg.TxStatus.Idle { let _ = work.simple_query("ROLLBACK") ?? [] }
+            let undone = work.tx_status() != pg.TxStatus.Idle
+            if undone { let _ = work.simple_query("ROLLBACK") ?? [] }
             // Flyway leaves a failed row only when nothing was rolled back and it held a session lock.
             // With its default lock CREATE INDEX CONCURRENTLY never finishes, so that has no Flyway result to copy.
-            if !in_transaction && (!config.transactional_lock || waits) {
+            if !in_transaction && !undone && (!config.transactional_lock || waits) {
                 entry.success = false
                 entry.execution_ms = elapsed_ms(start)
                 home.add(mut main, rank, entry)?

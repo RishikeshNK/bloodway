@@ -44,13 +44,18 @@ pub fn parse(file: str) -> Name {
                 stem = file[..(file.len() - s.len())].clone()
             }
         }
-        if !script { return .Ignored("") }
+        // Flyway runs a file without an extension as a script too.
+        if !script {
+            stem = (file.strip_suffix(".") ?? file).clone()
+            if stem.contains(".") { return .Ignored("") }
+            script = true
+        }
     }
     let separator = stem.find("__") ?? stem.len()
     let head = stem[..separator].clone()
     let description = stem[std.num.min(separator + 2, stem.len())..].clone().replace("_", " ")
     if is_callback(head) { return .Unsupported("callbacks are not supported") }
-    if head == "R" {
+    if head == "R" && separator < stem.len() {
         return if script { .Unsupported(SCRIPTS) } else { .Repeatable(description) }
     }
     for prefix in ["V", "B", "U"] {

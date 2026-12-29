@@ -133,13 +133,21 @@ pub fn split(text: str) -> Vec<Statement> fails { Error } {
     let keyword_count: u64 = 0
     let transactional = true
     let waits_for_others = false
-    let at: u64 = if text.starts_with(bloodway.checksum.BOM) { bloodway.checksum.BOM.len() } else { 0 }
+    let at: u64 = 0
     while at < s.len() {
         let c = s[at]
         let next: u8 = if at + 1 < s.len() { s[at + 1] } else { 0 }
         if std.text.is_ascii_space(c) {
             at += 1
             continue
+        }
+        if start is .None && (c < 0x20 || c >= 0x80) {
+            // Flyway also drops invisible characters between statements, such as the BOM of a file pasted into another.
+            let char = std.text.decode_char(text, at)
+            if c < 0x20 || char.c == 0xfeff || std.text.is_whitespace(char.c) {
+                at += char.len
+                continue
+            }
         }
         if c == '-' && next == '-' {
             while at < s.len() && s[at] != '\n' && s[at] != '\r' { at += 1 }

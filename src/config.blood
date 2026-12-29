@@ -328,7 +328,7 @@ priv fn decoded(raw: str) -> str fails { bloodway.fault.Fault } {
 /// Reads a `V1__x.sql.conf` file: whether to use a transaction, if it says.
 pub fn script_config(text: str, file: str) -> Option<bool> fails { bloodway.fault.Fault } {
     let out: Option<bool> = .None
-    for raw in text.replace("\r", "\n").split("\n") {
+    for raw in (text.strip_prefix(bloodway.checksum.BOM) ?? text).replace("\r", "\n").replace(":", "=").split("\n") {
         let line = raw.trim().clone()
         if line == "" || line.starts_with("#") || line.starts_with("!") { continue }
         let part = cut(line, "=")

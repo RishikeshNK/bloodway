@@ -55,7 +55,7 @@ test "file names" {
     let cases = [
         ("V1__one.sql", "V|1|one"), ("V1_2__a_b.sql", "V|1.2|a b"), ("V1.2__a.SQL", "V|1.2|a"),
         ("V1__a__b.sql", "V|1|a  b"), ("V2__.sql", "V|2|"), ("V2.sql", "V|2|"),
-        ("R__view.sql", "R|view"), ("R__é.sql", "R|é"), ("R.sql", "R|"),
+        ("R__view.sql", "R|view"), ("R__é.sql", "R|é"), ("R__.sql", "R|"), ("R.sql", "ignored"), ("V2__noext", "unsupported"), ("V1", "unsupported"), ("V5__a.", "unsupported"), ("R__noext", "unsupported"), ("VERSION", "ignored"), ("Rakefile", "ignored"), ("V1__x.txt", "ignored"),
         ("B1__base.sql", "unsupported"), ("V1__x.sh", "unsupported"), ("V1__x.py", "unsupported"), ("R__x.ps1", "unsupported"),
         ("beforeMigrate.sql", "unsupported"), ("afterMigrate__x.sql", "unsupported"), ("afterMigrateError.sql", "unsupported"),
         ("createSchema.sql", "unsupported"), ("afterInfoOperationFinish.sql", "unsupported"), ("beforeMigrate.sh", "unsupported"),

@@ -22,9 +22,15 @@ Flyway's behavior won.
 | More than 1,024 notices from one statement | All shown | Only the last 1,024 |
 | A migration that changes `client_encoding` | Fails | Fails, with a clearer message |
 | `/*` comment that is never closed | Drops the rest of the file silently and reports success | Refused before anything runs |
+| `(SELECT 1);`, a comment starting `/*/`, `$1` or a `CASE` directly inside a `CASE` in a `BEGIN ATOMIC` body | Splits the script in the wrong place | Works |
+| `REINDEX SCHEMA`, `VACUUM (FULL) pg_class` or a lock on the history table, with the default lock | Waits for itself (stopped after 60 seconds) | Works |
+| A stray `)` between statements | Dropped silently | Syntax error from PostgreSQL |
+| Emoji in repeatable descriptions | Sorted by UTF-16 code unit | Sorted by code point, so they can run in another order next to a few rare characters |
+| A version with non-ASCII digits (`V٣__x.sql`) | Runs it | Ignored with a warning |
+| File names with decomposed accents on macOS, or a backslash | Stored composed, and with `/` | Stored as they are, so use composed names if both tools share a database |
 | `e'it\'s; ok'` with a lower-case `e` | Splits the string in the wrong place and fails | Works |
 | `repair` with a description over 200 characters | Fails | Works |
-| `COPY ... FROM STDIN`, callbacks (`beforeMigrate.sql` and so on), script files (`.sh`, `.py`, ...), `B` baseline files, versions with a sign (`V-1__x.sql`) | Run them | Refused before anything runs |
+| `COPY ... FROM STDIN`, callbacks (`beforeMigrate.sql` and so on), script files (`.sh`, `.py`, ..., or no extension), `B` baseline files, versions with a sign (`V-1__x.sql`) | Run them | Refused before anything runs |
 | `U` undo files | Ignored silently | Ignored with a warning, like other near-miss names |
 | History rows of type `SQL_BASELINE` or `UNDO_*` | Understood | Refused |
 | No locations configured | Looks in its own installation folder | Refused |
@@ -55,6 +61,7 @@ Confirmed against a live Flyway, in both directions: whichever starts second wai
 
 - PostgreSQL versions other than 17.12. In Flyway, `ALTER TYPE ... ADD VALUE` counts as non-transactional before PostgreSQL 12; `bloodway` always runs it in a transaction.
 - Linux and Windows.
+- The two tools reading the same `flyway.toml`: its settings are tested one tool at a time.
 - A successful TLS connection to a real certificate. Refusing a self-signed one is confirmed.
 - IPv6: Blood's `pg` package can't connect to an IPv6 address.
 - `standard_conforming_strings = off`: known not to work for plain strings with backslash escapes, which are refused or fail.
