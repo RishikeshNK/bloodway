@@ -158,6 +158,15 @@ def test_script_cannot_release_the_lock():
     ok(finish(p))
 
 
+def test_failure_by_another_run_stops_the_waiting_one():
+    b = Box({"V1__v.sql": SLOW % 2 + "SELECT nope;\n", "V1__v.sql.conf": "executeInTransaction=false\n", "V2__two.sql": "CREATE TABLE two ();\n"})
+    a = b.start("migrate", "-postgresql.transactional.lock=false")
+    b.sleeping()
+    c = b.start("migrate")
+    fails(finish(a), "nope"), fails(finish(c), "failed migration to version 1")
+    assert b.tables() == "flyway_schema_history slow", b.tables()
+
+
 # --- killed runs ---
 
 def test_killed_in_a_transaction_leaves_nothing():
@@ -362,8 +371,8 @@ def test_transaction_mode_pooler_is_refused():
     b = Box({"V1__t.sql": "CREATE TABLE t ();\n"})
     hba = TMP / "data" / "pg_hba.conf"
     hba.write_text("host %s all 127.0.0.1/32 trust\n" % b.db + hba.read_text())  # the pooler can't do SCRAM
-    b.sql("SELECT pg_reload_conf()")
-    time.sleep(0.3)
+    before = b.sql("SELECT pg_conf_load_time() FROM pg_reload_conf()")
+    b.wait_for("SELECT pg_conf_load_time() > '%s'" % before)
     for newest_first in (False, True):
         pool = pooler.Pool(int(PORT), USER, b.db, newest_first)
         fails(b.run("migrate", "-url=jdbc:postgresql://127.0.0.1:%d/%s" % (pool.port, b.db), "-user=" + USER, "-locations=filesystem:sql", plain=True, env={"FLYWAY_PASSWORD": PW}), "session-mode")
@@ -376,6 +385,11 @@ def test_waiting_is_said_once():
     b.sleeping()
     assert ok(b.run("migrate", "-lockRetryCount=-1")).count("Waiting for") == 1
     ok(finish(first))
+
+
+def test_long_failing_statement_is_cut():
+    b = Box({"V1__long.sql": "SELECT nope, '%s';\n" % ("é" * 100000)})
+    assert len(fails(b.run("migrate"), "SELECT nope, 'éé", "é ... (200015 bytes)", "does not exist")) < 3000
 
 
 def test_notices_are_shown():
@@ -412,6 +426,17 @@ def test_baseline_and_repair_wait_for_a_running_migration():
         assert "Waiting for another" in b.run(command)[1]
         ok(finish(p))
         assert b.history() == "1:1:true"
+
+
+def test_folders():
+    b = Box({"V1__one.sql": "CREATE TABLE one ();\n", "../other/V2__two.sql": "CREATE TABLE two ();\n"})
+    (b.dir / "sql" / "linked").symlink_to(b.dir / "other")
+    env = {"FLYWAY_URL": b.url(), "FLYWAY_USER": USER, "FLYWAY_PASSWORD": PW}
+    ok(b.run("migrate"))
+    assert b.tables() == "flyway_schema_history one two"
+    fails(b.run("info", "-locations=filesystem:s*l", plain=True, env=env), "wildcards")
+    (b.dir / "sql" / "loop").symlink_to(b.dir / "sql")
+    fails(b.run("info"), "form a loop")
 
 
 # --- settings, hosts and passwords ---

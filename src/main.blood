@@ -133,14 +133,14 @@ priv fn time_zone() -> str needs { std.sys.Env, std.sys.Fs } fails { bloodway.fa
 
 /// The configured placeholders plus the ones Flyway provides. `flyway:filename` is added per file.
 priv fn placeholders(config: bloodway.config.Config, home: bloodway.history.Home) -> Map<str, str>
-    needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError }
+    needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, bloodway.fault.Fault }
 {
     let out = config.placeholders.clone()
     let now = std.time.local(std.sys.Clock.wall())?
     for (key, value) in [
         ("defaultschema", home.schema.clone()), ("user", home.role.clone()), ("database", home.database.clone()), ("table", home.table.clone()),
         ("environment", config.environment.clone()), ("timestamp", std.time.format_civil(now, "%Y-%m-%d %H:%M:%S")),
-        ("workingdirectory", std.sys.Fs.resolve(".")?),
+        ("workingdirectory", std.sys.Fs.resolve(".") ?? { fail bloodway.fault.Fault { message: "cannot read the working directory" } }),
     ] { out.insert("flyway:$key", value.clone()) }
     out
 }
@@ -158,13 +158,12 @@ priv fn info(config: bloodway.config.Config, home: bloodway.history.Home, files:
     let history = read_history(home, mut main)?
     let rows = bloodway.plan.rows(files, history, config.out_of_order)
     let lines = bloodway.render.lines(rows, files, history)
-    let version = bloodway.plan.current_version(rows, history)
-    let text: Option<str> = if version is .Some(v) { .Some(v.text.clone()) } else { .None }
+    let version = bloodway.plan.current_version(rows, history).map({ move v => v.text })
     if json {
-        say(std.json.encode(bloodway.render.Info { database: home.database.clone(), schema_name: home.schema.clone(), schema_version: text, migrations: lines }))?
+        say(std.json.encode(bloodway.render.Info { database: home.database.clone(), schema_name: home.schema.clone(), schema_version: version, migrations: lines }))?
         return
     }
-    say("Schema version: ${text ?? "<< Empty Schema >>"}")?
+    say("Schema version: ${version ?? "<< Empty Schema >>"}")?
     if lines.len() == 0 { say("No migrations found")? } else { std.sys.Stdio.write_out(bloodway.render.table(lines))? }
 }
 
@@ -176,7 +175,6 @@ priv fn check(problems: Vec<str>) fails { bloodway.fault.Fault } {
 priv fn validate(config: bloodway.config.Config, home: bloodway.history.Home, files: Vec<bloodway.plan.Migration>, mut main: pg.Conn)
     needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { pg.Error, std.Malformed, std.sys.IoError, bloodway.fault.Fault }
 {
-    if files.len() > 0 && !bloodway.history.has_schema(mut main, home.schema)? { fail bloodway.fault.Fault { message: "Validate failed: schema \"${home.schema}\" doesn't exist yet" } }
     let history = read_history(home, mut main)?
     check(bloodway.plan.problems(bloodway.plan.rows(files, history, config.out_of_order), files, history, false))?
     say("Successfully validated ${files.len()} migrations")?
@@ -200,15 +198,18 @@ priv fn migrate(config: bloodway.config.Config, home: bloodway.history.Home, fil
     home.lock(mut main, config.lock_retries)?
     for line in home.prepare(mut main, .None)? { tell(line) }
     let ran: Vec<u64> = []
+    let pending: Vec<u64> = []
     while true {
         // Another run may have applied something while this one waited for the lock.
-        for a in home.read(mut main, if history.len() > 0 { history[history.len() - 1].rank } else { -1 })? { history.push(a.clone()) }
-        let now = bloodway.plan.rows(files, history, config.out_of_order)
-        for r in now {
-            if r.state == bloodway.plan.State.Failed || r.state == bloodway.plan.State.FailedMissing { check(bloodway.plan.problems(now, files, history, true))? }
+        let news = home.read(mut main, if history.len() > 0 { history[history.len() - 1].rank } else { -1 })?
+        history.append_cloned(news)
+        // Only the row this run just added: the rest of the plan still holds.
+        if ran.len() > 0 && news.len() == 1 { pending.drop_front(1) } else {
+            let now = bloodway.plan.rows(files, history, config.out_of_order)
+            if now.any({ r => r.state == bloodway.plan.State.Failed || r.state == bloodway.plan.State.FailedMissing }) { check(bloodway.plan.problems(now, files, history, true))? }
+            // A description too long for its history row never matches it, and would run forever.
+            pending = [i for i in bloodway.plan.pending(now) if !ran.contains(i)]
         }
-        // A description too long for its history row never matches it, and would run forever.
-        let pending = [i for i in bloodway.plan.pending(now) if !ran.contains(i)]
         if pending.len() == 0 { break }
         let next = pending[0]
         let start = std.sys.Clock.now()
@@ -232,7 +233,7 @@ priv fn baseline(config: bloodway.config.Config, home: bloodway.history.Home, mu
     home.lock(mut main, config.lock_retries)?
     let existed = home.exists(mut main)?
     let entry = bloodway.history.Entry {
-        version: .Some(version.text.clone()), description: description.clone(), kind: "BASELINE", script: description.clone(), checksum: .None, execution_ms: 0, success: true,
+        version: .Some(version.clone()), description: description.clone(), kind: "BASELINE", script: description.clone(), checksum: .None, execution_ms: 0, success: true,
     }
     for line in home.prepare(mut main, .Some(entry))? { say(line)? }
     if existed {
@@ -272,7 +273,7 @@ priv fn repair(config: bloodway.config.Config, home: bloodway.history.Home, file
         match fix {
             .MarkDeleted(i) => {
                 home.add(mut main, rank, bloodway.history.Entry {
-                    version: if history[i].version is .Some(v) { Option.Some(v.text.clone()) } else { Option<str>.None }, description: history[i].description.clone(),
+                    version: history[i].version.clone(), description: history[i].description.clone(),
                     kind: "DELETE", script: history[i].script.clone(), checksum: history[i].checksum, execution_ms: 0, success: history[i].success,
                 })?
                 rank += 1

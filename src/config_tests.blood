@@ -1,11 +1,12 @@
 /// Tests for reading and merging settings.
 namespace bloodway.config_tests
 
-/// Builds a config from flags, with defaults for what every run needs. Returns the error text on failure.
+/// The error these settings give, or "".
 priv fn problem(flags: Vec<str>, env: Vec<(str, str)>, toml_text: str) -> str {
     try { let _ = config(flags, env, toml_text)?; "" } catch { e => e.message }
 }
 
+/// Merges the settings as `main` does.
 priv fn config(flags: Vec<str>, env: Vec<(str, str)>, toml_text: str) -> bloodway.config.Config fails { bloodway.fault.Fault } {
     let merged: Map<str, str> = Map.new()
     bloodway.config.add_toml(mut merged, toml_text, "flyway.toml")?
@@ -92,6 +93,7 @@ test "database URLs" {
     let c = bloodway.config.connection("postgresql://a:b@db.example.com/d", "x", "y")?
     assert c.user == "a" && c.password == "b" && c.sslmode == pg.SslMode.Require
     assert bloodway.config.connection("postgresql://a@h/d?sslmode=disable", "", "")?.sslmode == pg.SslMode.Disable
+    assert bloodway.config.connection("postgresql://a@localhost/d?ssl=true", "", "")?.sslmode == pg.SslMode.VerifyFull
 }
 
 test "only this machine counts as local" {
@@ -122,16 +124,17 @@ test "errors about settings never repeat a password" {
     }
 }
 
-test "an earlier review's mistakes stay fixed" {
+test "refuses settings that are misplaced, repeated or of the wrong type" {
     let base: Vec<str> = ["migrate", "-url=postgresql://u@localhost/d"]
-    for text in [
-        "[[flyway]]\ntable = \"x\"", "flyway = \"x\"", "environments = 3", "[environments]\ndefault = \"x\"", "[flyway]\ntable = [\"a\", \"b\"]",
-        "[flyway.placeholders]\nx = [\"a\"]", "[environments.default]\nschemas = \"a,b\"", "[flyway]\nlocations = \"filesystem:a\"", "[flyway]\nundo = true",
-        "[flyway]\nconfigFiles = [\"x\"]", "[flyway]\ntable = \"a\"\nTable = \"b\"", "[flyway]\nschemas = [\"a\"]",
-        r#"[flyway]
-defaultSchema = "${env.APP}""#, r#"[flyway.placeholders]
-x = "a ${env.APP}""#,
-    ] { assert problem(base, [], text) != "" }
+    let cases = [
+        ("[[flyway]]\ntable = \"x\"", "must be tables"), ("flyway = \"x\"", "must be tables"), ("environments = 3", "must be tables"),
+        ("[environments]\ndefault = \"x\"", "[environments.default] must be a table"), ("[flyway]\ntable = [\"a\", \"b\"]", "\"table\" has the wrong type"),
+        ("[flyway.placeholders]\nx = [\"a\"]", "wrong type"), ("[environments.default]\nschemas = \"a,b\"", "must be a list"),
+        ("[flyway]\nlocations = \"filesystem:a\"", "must be a list"), ("[flyway]\nundo = true", "unknown setting \"undo\""),
+        ("[flyway]\nconfigFiles = [\"x\"]", "does not belong"), ("[flyway]\ntable = \"a\"\nTable = \"b\"", "given twice"), ("[flyway]\nschemas = [\"a\"]", "does not belong"),
+        ("[flyway]\ndefaultSchema = \"$${env.APP}\"", "resolvers"), ("[flyway.placeholders]\nx = \"a $${env.APP}\"", "resolvers"),
+    ]
+    for c in cases { assert problem(base, [], c.0).contains(c.1) }
     for flag in ["-environments.default.url=x", "-sqlMigrationPrefix=v", "-table=a#", "-placeholders.x=$${env.X}"] {
         let flags = base.clone()
         flags.push(flag.clone())

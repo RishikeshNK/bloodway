@@ -83,9 +83,9 @@ pub fn sort(mut files: Vec<Migration>) fails { bloodway.fault.Fault } {
         }
     }
     for i in 1..files.len() {
-        let a = files.get_view(i - 1)
-        let b = files.get_view(i)
-        if a is .Some(x) && b is .Some(y) && same_migration(x.version, x.description, y.version, y.description) {
+        let x: view Migration = files[i - 1]
+        let y: view Migration = files[i]
+        if same_migration(x.version, x.description, y.version, y.description) {
             let what = if x.version is .Some(v) { "migration with version ${v.text}" } else { "repeatable migration with description ${x.description}" }
             fail bloodway.fault.Fault { message: "Found more than one $what\n-> ${x.path}\n-> ${y.path}" }
         }
@@ -96,7 +96,6 @@ pub fn sort(mut files: Vec<Migration>) fails { bloodway.fault.Fault } {
 pub fn rows(files: Vec<Migration>, history: Vec<Applied>, out_of_order: bool) -> Vec<Row> {
     let deleted = Vec.filled(history.len(), false)
     let late = Vec.filled(history.len(), false)
-    let baseline: u64 = history.len()
     let newest: u64 = history.len()
     for i in 0..history.len() {
         if history[i].kind == "DELETE" && history[i].success {
@@ -110,9 +109,6 @@ pub fn rows(files: Vec<Migration>, history: Vec<Applied>, out_of_order: bool) ->
                 }
             }
         }
-        if history[i].kind == "BASELINE" && history[i].version is .Some(v) {
-            if baseline == history.len() || is_newer(v, history[baseline].version) { baseline = i }
-        }
     }
     for i in 0..history.len() {
         if history[i].version is .Some(v) && !is_hidden(history[i]) {
@@ -124,7 +120,7 @@ pub fn rows(files: Vec<Migration>, history: Vec<Applied>, out_of_order: bool) ->
         }
     }
     let last_applied: Option<bloodway.version.Version> = if newest < history.len() { history[newest].version.clone() } else { .None }
-    let last_baseline: Option<bloodway.version.Version> = if baseline < history.len() { history[baseline].version.clone() } else { .None }
+    let last_baseline = newest_baseline(history)
     let last_file: Option<bloodway.version.Version> = .None
     for f in files { if f.version is .Some(v) { last_file = .Some(v.clone()) } }
 
@@ -138,8 +134,7 @@ pub fn rows(files: Vec<Migration>, history: Vec<Applied>, out_of_order: bool) ->
     for i in 0..files.len() { by_version.insert(file_key(files[i].version, files[i].description), i) }
 
     for i in 0..history.len() {
-        let a = history.get_view(i)
-        let .Some(h) = a else { continue }
+        let h: view Applied = history[i]
         if is_hidden(h) { continue }
         let repeatable = h.version is .None
         let is_latest = !repeatable || (latest.get_cloned_str(h.description) ?? h.rank) == h.rank
@@ -186,9 +181,15 @@ pub fn rows(files: Vec<Migration>, history: Vec<Applied>, out_of_order: bool) ->
         let row = Row { file: .Some(i), applied: .None, state }
         if state == State.BelowBaseline || state == State.BaselineIgnored { below.push(row) } else { todo.push(row) }
     }
-    for r in done { below.push(r) }
-    for r in todo { below.push(r) }
+    below.append_copy(done)
+    below.append_copy(todo)
     below
+}
+
+priv fn newest_baseline(history: Vec<Applied>) -> Option<bloodway.version.Version> {
+    let best: Option<bloodway.version.Version> = .None
+    for a in history { if a.kind == "BASELINE" && a.version is .Some(v) && (best is .None || is_newer(v, best)) { best = .Some(v.clone()) } }
+    best
 }
 
 priv fn is_newer(v: bloodway.version.Version, than: Option<bloodway.version.Version>) -> bool {
@@ -237,8 +238,7 @@ pub fn fixes(rows: Vec<Row>, files: Vec<Migration>, history: Vec<Applied>) -> Ve
     let changed: Vec<Fix> = []
     for r in rows {
         let .Some(i) = r.applied else { continue }
-        let a = history.get_view(i)
-        let .Some(h) = a else { continue }
+        let h: view Applied = history[i]
         if h.is_synthetic() { continue }
         if r.state == State.Missing || r.state == State.FailedMissing { gone.push(.MarkDeleted(i)) }
         let .Some(f) = r.file else { continue }
@@ -250,7 +250,7 @@ pub fn fixes(rows: Vec<Row>, files: Vec<Migration>, history: Vec<Applied>) -> Ve
         }
         if stale { changed.push(.Align { applied: i, file: f }) }
     }
-    for c in changed { gone.push(c) }
+    gone.append_copy(changed)
     gone
 }
 
@@ -279,10 +279,7 @@ priv fn Mismatch.text(m: Mismatch) -> str {
 
 /// Everything `validate` complains about, in Flyway's words. `migrate` ignores pending migrations.
 pub fn problems(rows: Vec<Row>, files: Vec<Migration>, history: Vec<Applied>, ignore_pending: bool) -> Vec<str> {
-    let last_baseline: Option<bloodway.version.Version> = .None
-    for a in history {
-        if a.kind == "BASELINE" && a.version is .Some(v) && (last_baseline is .None || is_newer(v, last_baseline)) { last_baseline = .Some(v.clone()) }
-    }
+    let last_baseline = newest_baseline(history)
     let out: Vec<str> = []
     for r in rows {
         let problem = problem(r, files, history, last_baseline, ignore_pending)
@@ -309,8 +306,8 @@ priv fn problem(r: Row, files: Vec<Migration>, history: Vec<Applied>, last_basel
             let what = if version is .Some(_) { "migration to version $id ($description)" } else { "repeatable migration: $id" }
             return "Detected failed $what.\nPlease remove any half-completed changes then run repair to fix the schema history."
         }
-        .Ignored => return "Detected resolved migration not applied to database: $id.\nTo ignore this migration, set -ignoreMigrationPatterns='*:ignored'. To allow executing this migration, set -outOfOrder=true.",
-        .Pending => return if ignore_pending { "" } else { "Detected resolved ${kind}migration not applied to database: $id.\nTo fix this error, either run migrate, or set -ignoreMigrationPatterns='*:pending'." },
+        .Ignored => return "Detected resolved migration not applied to database: $id.\nTo run it anyway, set -outOfOrder=true.",
+        .Pending => return if ignore_pending { "" } else { "Detected resolved ${kind}migration not applied to database: $id.\nRun migrate to apply it." },
         .Outdated if !ignore_pending => return "Detected outdated resolved repeatable migration that should be re-applied to database: $id.\nRun migrate to execute this migration.",
         .Deleted | .Future | .FailedFuture | .BelowBaseline | .BaselineIgnored => return "",
         _ => (),
@@ -324,8 +321,7 @@ priv fn problem(r: Row, files: Vec<Migration>, history: Vec<Applied>, last_basel
     if version is .Some(v) && last_baseline is .Some(b) && !(v > b) { return "" }
     let which = if version is .Some(_) { "version $id" } else { history[i].script.clone() }
     if history[i].kind != "SQL" { return Mismatch { what: "type", id: which, applied: history[i].kind.clone(), resolved: "SQL" }.text() }
-    let check_sum = version is .Some(_) || (ignore_pending && r.state != State.Outdated && r.state != State.Superseded)
-    if check_sum && !history[i].matches_checksum(files[f]) {
+    if version is .Some(_) && !history[i].matches_checksum(files[f]) {
         let was = if history[i].checksum is .Some(c) { "$c" } else { "null" }
         return Mismatch { what: "checksum", id: which, applied: was, resolved: "${files[f].checksum}" }.text()
     }

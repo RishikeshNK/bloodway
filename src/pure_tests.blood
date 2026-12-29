@@ -113,7 +113,7 @@ test "placeholders" {
     let cases = [
         (r"${who} ${WHO}", "ann ann"), (r"-- ${who}é${who}", "-- annéann"), (r"a${empty}b", "ab"), (r"${nested}", r"${who}"),
         (r"${flyway:table}", "h"), (r"$ $1 {who} $who", r"$ $1 {who} $who"), (r"$$${who}$$", r"$$ann$$"), (r"$${who}", r"$${who}"),
-        (r"${nope}", "undefined nope"), (r"${who", "undefined who"), (r"${", "undefined "), ("$", "$"), ("é$", "é$"), ("", ""),
+        (r"${nope}", "undefined nope"), (r"${who", "undefined who"), ("$${who\nselect 1;", "undefined who"), (r"${", "undefined "), ("$", "$"), ("é$", "é$"), ("", ""),
     ]
     for c in cases { std.test.assert_eq(c.0, replaced(c.0), c.1) }
 }
@@ -158,7 +158,7 @@ test "splits only at real statement ends" {
         ("a;\r\nb;\r\n", "1:a | 2:b"), ("a;  b  ", "1:a | 1:b"),
         ("'open;\nb", "1:'open;\nb"), (r"$$open;", r"1:$$open;"), ("a);b", "1:a) | 1:b"),
         ("a;\n(b;", "line 2: statement ends inside a parenthesis or BEGIN ATOMIC block"),
-        ("a;\n/* b", "line 2: this /* comment is never closed"),
+        ("f begin atomic a;b", "line 1: statement ends inside a parenthesis or BEGIN ATOMIC block"), ("a;\n/* b", "line 2: this /* comment is never closed"),
     ]
     for c in cases { std.test.assert_eq(c.0, pieces(c.0), c.1) }
 }

@@ -24,10 +24,7 @@ priv fn is_callback(name: str) -> bool {
     if name == "createSchema" || name == "beforeCreateSchema" { return true }
     let event = name.strip_prefix("before") ?? (name.strip_prefix("after") ?? "")
     let base = event.strip_suffix("Error") ?? (event.strip_suffix("OperationFinish") ?? event.clone())
-    for c in CALLBACKS {
-        if base == c { return true }
-    }
-    false
+    CALLBACKS.any({ c => c == base })
 }
 
 priv fn has_suffix(file: str, suffix: str) -> bool {

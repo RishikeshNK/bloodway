@@ -105,6 +105,7 @@ test "long names are cut the way Flyway cuts them" {
     let long = "é".repeat(201)
     assert bloodway.plan.short_description(long) == "${"é".repeat(197)}..."
     assert bloodway.plan.short_description("é".repeat(200)) == "é".repeat(200)
+    assert bloodway.plan.short_description("${"x".repeat(198)}🩸🩸").ends_with("...")
     let script = "x".repeat(1001)
     assert bloodway.plan.short_script(script) == "...${"x".repeat(997)}"
 }

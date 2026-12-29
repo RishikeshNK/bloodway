@@ -14,7 +14,7 @@ pub struct Home {
 }
 
 /// Quotes a name the way Flyway does.
-priv fn quoted(name: str) -> str { "\"${name.replace("\"", "\"\"")}\"" }
+pub fn quoted(name: str) -> str { "\"${name.replace("\"", "\"\"")}\"" }
 
 pub fn Home.qualified(h: Home) -> str { "${quoted(h.schema)}.${quoted(h.table)}" }
 
@@ -23,7 +23,7 @@ priv fn Home.quoted_schemas(h: Home, names: Vec<str>) -> str {
 }
 
 /// Runs one query with bound text parameters and returns its rows as text.
-pub fn ask(mut c: pg.Conn, sql: str, params: Vec<str>) -> Vec<Vec<Option<str>>>
+priv fn ask(mut c: pg.Conn, sql: str, params: Vec<str>) -> Vec<Vec<Option<str>>>
     needs { std.sys.Net, std.sys.Poll } fails { pg.Error, std.Malformed }
 {
     let bound = [pg.Param.text(p) for p in params]
@@ -68,7 +68,7 @@ pub fn Home.exists(h: Home, mut c: pg.Conn) -> bool needs { std.sys.Net, std.sys
     ask_one(mut c, sql, [h.schema.clone(), h.table.clone()])? != "0"
 }
 
-pub fn has_schema(mut c: pg.Conn, name: str) -> bool needs { std.sys.Net, std.sys.Poll } fails { pg.Error, std.Malformed } {
+priv fn has_schema(mut c: pg.Conn, name: str) -> bool needs { std.sys.Net, std.sys.Poll } fails { pg.Error, std.Malformed } {
     ask_one(mut c, "SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname = $1", [name.clone()])? != "0"
 }
 
@@ -106,7 +106,7 @@ priv fn number(text: str) -> i64 fails { bloodway.fault.Fault } {
 
 /// A row about to be written; `rank` and `installed_by` complete it.
 pub struct Entry {
-    pub version: Option<str>,
+    pub version: Option<bloodway.version.Version>,
     pub description: str,
     pub kind: str,
     pub script: str,
@@ -116,11 +116,11 @@ pub struct Entry {
 }
 
 pub fn Home.add(h: Home, mut c: pg.Conn, rank: i64, e: Entry) needs { std.sys.Net, std.sys.Poll } fails { pg.Error, std.Malformed } {
-    let version = if e.version is .Some(v) { "$1" } else { "NULLIF($1, '')" }
+    let version = if e.version is .Some(v) { v.text.clone() } else { "" }
     let checksum = if e.checksum is .Some(n) { "$n" } else { "NULL" }
-    let sql = "INSERT INTO ${h.qualified()} (installed_rank, version, description, type, script, checksum, installed_by, execution_time, success) VALUES ($rank, $version, $$2, $$3, $$4, $checksum, $$5, ${e.execution_ms}, ${e.success})"
+    let sql = "INSERT INTO ${h.qualified()} (installed_rank, version, description, type, script, checksum, installed_by, execution_time, success) VALUES ($rank, NULLIF($$1, ''), $$2, $$3, $$4, $checksum, $$5, ${e.execution_ms}, ${e.success})"
     let _ = ask(mut c, sql, [
-        e.version.clone() ?? "", bloodway.plan.short_description(e.description), e.kind.clone(), bloodway.plan.short_script(e.script), h.role.clone(),
+        version, bloodway.plan.short_description(e.description), e.kind.clone(), bloodway.plan.short_script(e.script), h.role.clone(),
     ])?
 }
 

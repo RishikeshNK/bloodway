@@ -24,13 +24,14 @@ BW_HOST=127.0.0.1
 BW_USER=bw_test
 BW_DB=postgres
 BW_PASSWORD="$(LC_ALL=C openssl rand -hex 16)"
-BW_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
-[ "$BW_PORT" != 5432 ]
 
 (umask 077; printf '%s\n' "$BW_PASSWORD" > "$BW_TMP/pw")
 "$PG_BIN/initdb" -D "$BW_TMP/data" -U "$BW_USER" -A scram-sha-256 --pwfile="$BW_TMP/pw" \
     -E UTF8 --locale=C >"$BW_TMP/initdb.log" 2>&1 || { cat "$BW_TMP/initdb.log" >&2; exit 1; }
 rm "$BW_TMP/pw"
+# Picked last, so another process has the least time to take it.
+BW_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
+[ "$BW_PORT" != 5432 ] || { echo "picked the default port by chance; run again" >&2; exit 1; }
 # TCP on loopback only, no Unix socket, so nothing can mistake this for a real server.
 "$PG_BIN/pg_ctl" -D "$BW_TMP/data" -w -l "$BW_TMP/pg.log" \
     -o "-p $BW_PORT -c listen_addresses=$BW_HOST -c unix_socket_directories='' -c fsync=off" \

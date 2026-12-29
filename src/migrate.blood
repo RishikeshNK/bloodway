@@ -39,7 +39,7 @@ pub fn run(m: bloodway.plan.Migration, rank: i64, home: bloodway.history.Home, c
     home.reset(mut work)?
     let start = std.sys.Clock.now()
     let entry = bloodway.history.Entry {
-        version: if m.version is .Some(v) { Option.Some(v.text.clone()) } else { Option<str>.None }, description: m.description.clone(), kind: "SQL",
+        version: m.version.clone(), description: m.description.clone(), kind: "SQL",
         script: m.script.clone(), checksum: .Some(m.checksum), execution_ms: 0, success: true,
     }
     let waits = false
@@ -70,7 +70,7 @@ pub fn run(m: bloodway.plan.Migration, rank: i64, home: bloodway.history.Home, c
                 home.add(mut main, rank, entry)?
             }
             let after = if split { "failed; not all of it ran in one transaction, so earlier statements in the file may have taken effect" } else { "failed and was rolled back" }
-            fail Broken { message: "${title(m)} $after\n  file:      ${m.path}\n  line:      $line\n${config.unfill("  statement: ${s.text.trim()}\n$problem")}" }
+            fail Broken { message: "${title(m)} $after\n  file:      ${m.path}\n  line:      $line\n${config.unfill("  statement: ${shortened(s.text.trim())}\n$problem")}" }
         }
         split = split || work.tx_status() == pg.TxStatus.Idle
         for n in work.drain_notices() { std.sys.Stdio.eprintln(bloodway.fault.hide("${n.severity}: ${n.message}", config.db.password)) }
@@ -85,7 +85,7 @@ pub fn run(m: bloodway.plan.Migration, rank: i64, home: bloodway.history.Home, c
         }
         // The script may have switched to a role that can't write the history table.
         let _ = work.simple_query("SET LOCAL SESSION AUTHORIZATION DEFAULT")?
-        let _ = work.simple_query("SET LOCAL ROLE \"${home.role.replace("\"", "\"\"")}\"")?
+        let _ = work.simple_query("SET LOCAL ROLE ${bloodway.history.quoted(home.role)}")?
         home.add(mut work, rank, entry)?
         let _ = work.simple_query("COMMIT")?
     } catch {
@@ -95,6 +95,11 @@ pub fn run(m: bloodway.plan.Migration, rank: i64, home: bloodway.history.Home, c
         }
         _ => ?
     }
+}
+
+priv fn shortened(text: str) -> str {
+    if text.len() <= 2000 { return text.clone() }
+    "${text[..std.text.floor_char_boundary(text, 2000)]} ... (${text.len()} bytes)"
 }
 
 priv fn elapsed_ms(start: u64) -> i64 needs { std.sys.Clock } { ((std.sys.Clock.now() - start) / 1000000).to_i64() }

@@ -107,19 +107,6 @@ priv fn name_end(s: [u8], from: u64) -> u64 {
     at
 }
 
-priv fn is_keyword(word: [u8]) -> bool {
-    for c in word {
-        if !is_word_start(c) { return false }
-    }
-    true
-}
-
-priv fn newlines(s: [u8]) -> u64 {
-    let n: u64 = 0
-    for c in s { if c == '\n' { n += 1 } }
-    n
-}
-
 /// Line of the 1-based character `position` PostgreSQL reports for an error in `text`.
 pub fn line_at(statement: Statement, position: u64) -> u64 {
     let seen: u64 = 0
@@ -159,7 +146,7 @@ pub fn split(text: str) -> Vec<Statement> fails { Error } {
             continue
         }
         if c == '/' && next == '*' {
-            at = comment_end(s, at + 2) ?? { fail Error { kind: .UnclosedComment, line: line + newlines(s[counted..at]) } }
+            at = comment_end(s, at + 2) ?? { fail Error { kind: .UnclosedComment, line: line + text[counted..at].count("\n") } }
             continue
         }
         if c == ';' && parens <= 0 && blocks == 0 {
@@ -178,7 +165,7 @@ pub fn split(text: str) -> Vec<Statement> fails { Error } {
         }
         if start is .None {
             start = .Some(at)
-            line += newlines(s[counted..at])
+            line += text[counted..at].count("\n")
             counted = at
         }
         let was_after_begin = after_begin
@@ -186,7 +173,7 @@ pub fn split(text: str) -> Vec<Statement> fails { Error } {
         if is_word_start(c) && !((c == 'e' || c == 'E') && next == '\'') {
             let end = word_end(s, at)
             let past = name_end(s, end)
-            if past == end && is_keyword(s[at..end]) && parens <= 0 {
+            if past == end && s[at..end].all({ b => is_word_start(b) }) && parens <= 0 {
                 let word = std.text.ascii_upper_str(text[at..end].clone())
                 if word == "ATOMIC" && was_after_begin || word == "CASE" && blocks > 0 { blocks += 1 }
                 if word == "END" && blocks > 0 { blocks -= 1 }
@@ -195,7 +182,7 @@ pub fn split(text: str) -> Vec<Statement> fails { Error } {
                 if keyword_count <= MAX_KEYWORDS {
                     if keyword_count > 1 { keywords.push(" ") }
                     keywords.push(word)
-                    for k in NOT_IN_TRANSACTION { if keywords == k { transactional = false } }
+                    if NOT_IN_TRANSACTION.any({ k => k == keywords }) { transactional = false }
                     if !transactional && keywords.starts_with("CREATE") && keywords.ends_with("CONCURRENTLY") { waits_for_others = true }
                     if keywords.starts_with("COPY ") && keywords.ends_with(" FROM STDIN") { fail Error { kind: .CopyFromStdin, line: line } }
                 }
