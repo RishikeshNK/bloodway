@@ -14,7 +14,7 @@ pub fn replace(text: str, values: Map<str, str>) -> str fails { Undefined } {
             at = std.num.min(dollar + 2, text.len())
             continue
         }
-        let end = text.find_from("}", dollar) ?? { fail Undefined { name: text[(dollar + 2)..].clone() } }
+        let end = text.find_from("}", dollar) ?? { fail Undefined { name: text[(dollar + 2)..].clone().split("\n")[0].clone() } }
         let name = text[(dollar + 2)..end].clone()
         let .Some(value) = values.get_view_str(std.text.lower(name)) else { fail Undefined { name } }
         out.push(text[copied..dollar])

@@ -8,6 +8,7 @@ pub struct Broken { pub message: str }
 /// Other mistakes surface when their migration is reached, as in Flyway.
 pub fn check_supported(files: Vec<bloodway.plan.Migration>, pending: Vec<u64>, values: Map<str, str>) fails { bloodway.fault.Fault } {
     for i in pending {
+        if files[i].version is .Some(v) && v.text.len() > 50 { fail bloodway.fault.Fault { message: "${files[i].path}: the version is longer than the 50 characters the history table holds" } }
         // An undefined placeholder is one of the mistakes left for later.
         let text = sql_of(files[i], values) ?? files[i].text.clone()
         try { let _ = bloodway.splitter.split(text)? } catch {
@@ -46,19 +47,28 @@ pub fn run(m: bloodway.plan.Migration, rank: i64, home: bloodway.history.Home, c
         waits = waits || s.waits_for_others
         // Not only for the first statement: a script may commit by itself, and the Java driver then starts another.
         if in_transaction && work.tx_status() == pg.TxStatus.Idle { let _ = work.simple_query("BEGIN")? }
+        let problem = ""
+        let line = s.line
         try { let _ = work.simple_query(s.text)? } catch {
             pg.Error.Server(e) => {
-                if work.tx_status() != pg.TxStatus.Idle { let _ = work.simple_query("ROLLBACK") ?? [] }
-                // Flyway leaves a failed row only when nothing was rolled back and it held a session lock.
-                // With its default lock CREATE INDEX CONCURRENTLY never finishes, so that has no Flyway result to copy.
-                if !in_transaction && (!config.transactional_lock || waits) {
-                    entry.success = false
-                    entry.execution_ms = elapsed_ms(start)
-                    home.add(mut main, rank, entry)?
-                }
-                fail Broken { message: explain(m, s, e, in_transaction) }
+                problem = details(e)
+                line = bloodway.splitter.line_at(s, e.position.to_u64())
             }
             _ => ?
+        }
+        // Text is always sent as UTF-8, so with any other setting the server would store garbage.
+        if problem == "" && (work.server_param("client_encoding") ?? "UTF8") != "UTF8" { problem = "  error:     the script changed client_encoding; only UTF8 is supported" }
+        if problem != "" {
+            if work.tx_status() != pg.TxStatus.Idle { let _ = work.simple_query("ROLLBACK") ?? [] }
+            // Flyway leaves a failed row only when nothing was rolled back and it held a session lock.
+            // With its default lock CREATE INDEX CONCURRENTLY never finishes, so that has no Flyway result to copy.
+            if !in_transaction && (!config.transactional_lock || waits) {
+                entry.success = false
+                entry.execution_ms = elapsed_ms(start)
+                home.add(mut main, rank, entry)?
+            }
+            let after = if in_transaction { "failed and was rolled back" } else { "failed; it ran outside a transaction, so earlier statements in the file took effect" }
+            fail Broken { message: "${title(m)} $after\n  file:      ${m.path}\n  line:      $line\n${config.unfill("  statement: ${s.text.trim()}\n$problem")}" }
         }
         for n in work.drain_notices() { std.sys.Stdio.eprintln(bloodway.fault.hide("${n.severity}: ${n.message}", config.db.password)) }
     }
@@ -77,7 +87,7 @@ pub fn run(m: bloodway.plan.Migration, rank: i64, home: bloodway.history.Home, c
     } catch {
         pg.Error.Server(e) => {
             if work.tx_status() != pg.TxStatus.Idle { let _ = work.simple_query("ROLLBACK") ?? [] }
-            fail Broken { message: "${title(m)} failed when it was committed, and was rolled back\n  file:      ${m.path}\n${details(e)}" }
+            fail Broken { message: "${title(m)} failed when it was committed, and was rolled back\n  file:      ${m.path}\n${config.unfill(details(e))}" }
         }
         _ => ?
     }
@@ -94,10 +104,4 @@ priv fn details(e: pg.ServerError) -> str {
     if e.detail != "" { out.push("\n  detail:    ${e.detail}") }
     if e.hint != "" { out.push("\n  hint:      ${e.hint}") }
     out
-}
-
-priv fn explain(m: bloodway.plan.Migration, s: bloodway.splitter.Statement, e: pg.ServerError, rolled_back: bool) -> str {
-    let line = bloodway.splitter.line_at(s, e.position.to_u64())
-    let after = if rolled_back { "failed and was rolled back" } else { "failed; it ran outside a transaction, so earlier statements in the file took effect" }
-    "${title(m)} $after\n  file:      ${m.path}\n  line:      $line\n  statement: ${s.text.trim()}\n${details(e)}"
 }

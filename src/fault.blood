@@ -3,7 +3,20 @@ namespace bloodway.fault
 
 pub struct Fault { pub message: str }
 
-/// `text` without the database password, which a statement or server message might repeat.
+/// `text` as it is safe to print: without the database password, plain or as an SQL string or name
+/// would spell it, and without control characters that could rewrite the terminal.
 pub fn hide(text: str, password: str) -> str {
-    if password == "" { text.clone() } else { text.replace(password, "********") }
+    let out = text.clone()
+    if password != "" {
+        for spelling in [
+            password.replace("\\", "\\\\").replace("'", "\\'"), password.replace("\\", "\\\\").replace("'", "''"), password.replace("'", "''"),
+            password.replace("\"", "\"\""), password.clone(),
+        ] { out = out.replace(spelling, "********") }
+    }
+    let shown = ""
+    for c in std.text.chars(out) { 
+        let control = c < 0x20 && c != 0x0a && c != 0x09 || c >= 0x7f && c < 0xa0
+        if control { shown.push("?") } else { shown.push_char(c) }
+    }
+    shown
 }

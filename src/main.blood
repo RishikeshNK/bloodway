@@ -65,7 +65,7 @@ priv fn start(mut password: str)
     if args.command == "baseline" { return baseline(config, home, mut main)? }
     let values = placeholders(config, home)?
     let found = bloodway.files.find(config.locations, values)?
-    for w in found.warnings { std.sys.Stdio.eprintln("WARNING: $w") }
+    for w in found.warnings { std.sys.Stdio.eprintln("WARNING: ${bloodway.fault.hide(w, password)}") }
     match args.command {
         "info" => info(config, home, found.migrations, mut main, args.json)?,
         "repair" => repair(config, home, found.migrations, mut main)?,
@@ -77,8 +77,8 @@ priv fn start(mut password: str)
 /// Merges the config files, then FLYWAY_* variables, then flags.
 priv fn settings(args: bloodway.config.Args) -> Map<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { bloodway.fault.Fault } {
     let outer: Map<str, str> = Map.new()
-    for name in bloodway.config.add_env(mut outer, std.sys.Env.vars())? { std.sys.Stdio.eprintln("WARNING: ignoring unknown variable $name") }
-    for (key, value) in args.settings.entries() { outer.insert(key.clone(), value.clone()) }
+    for name in bloodway.config.add_env(mut outer, variables()?)? { std.sys.Stdio.eprintln("WARNING: ignoring unknown variable $name") }
+    bloodway.config.merge(mut outer, args.settings)
 
     let merged: Map<str, str> = Map.new()
     let files = bloodway.config.items(outer, "configfiles")
@@ -91,15 +91,26 @@ priv fn settings(args: bloodway.config.Args) -> Map<str, str> needs { std.sys.En
             continue
         }
         if !f.ends_with(".toml") { fail bloodway.fault.Fault { message: "config file $f: only TOML files are supported" } }
-        let text = std.sys.Fs.read_text(f) ?? { fail bloodway.fault.Fault { message: "cannot read config file $f" } }
-        bloodway.config.add_toml(mut merged, text, f)?
+        let raw = std.sys.Fs.read_text(f) ?? { fail bloodway.fault.Fault { message: "cannot read config file $f" } }
+        bloodway.config.add_toml(mut merged, raw.strip_prefix(bloodway.checksum.BOM) ?? raw.clone(), f)?
         read += 1
     }
     if read == 0 && (std.sys.Fs.exists("flyway.conf") ?? false) {
         fail bloodway.fault.Fault { message: "flyway.conf is Flyway's old format and is not supported; convert it to flyway.toml" }
     }
-    for (key, value) in outer.entries() { merged.insert(key.clone(), value.clone()) }
+    bloodway.config.merge(mut merged, outer)
     merged
+}
+
+/// The environment. `Env.vars` would drop a FLYWAY_* variable that isn't UTF-8 without a word.
+priv fn variables() -> Vec<(str, str)> needs { std.sys.Env } fails { bloodway.fault.Fault } {
+    let out: Vec<(str, str)> = []
+    for e in std.sys.Env.vars_bytes() {
+        let name = std.bytes.to_str(e.key) ?? ""
+        if !name.starts_with("FLYWAY_") { continue }
+        out.push((name.clone(), std.bytes.to_str(e.value) ?? { fail bloodway.fault.Fault { message: "variable $name is not valid UTF-8" } }))
+    }
+    out
 }
 
 /// The configured placeholders plus the ones Flyway provides. `flyway:filename` is added per file.

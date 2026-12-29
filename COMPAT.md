@@ -1,0 +1,54 @@
+# Compatibility with Flyway
+
+Compared with Flyway OSS 13.12.0 on PostgreSQL 17.12, macOS arm64, by the cases in `harness/cases.py`. Each case runs with Flyway alone, `bloodway` alone, and the two taking turns. After every step the exit status, all history columns except the time and duration, the `pg_dump` of the schema, the rows and the `info` output must match.
+
+## Where the spec and Flyway disagreed
+
+Flyway's behavior won.
+
+- **Repeatable checksums** cover the text after placeholders are replaced. Versioned checksums cover the raw file. For a repeatable migration the raw file's checksum is accepted too.
+- **Failed migrations outside a transaction** leave a failed row only when Flyway runs with `postgresql.transactional.lock=false`. With its default lock they leave no row and show as pending.
+- **An empty history table** is created by `migrate` even when there is nothing to run.
+
+## Different on purpose
+
+| Situation | Flyway | bloodway |
+|---|---|---|
+| `CREATE INDEX CONCURRENTLY` with default settings | Waits forever for its own lock's transaction | Works. If it fails, a failed row is recorded, as Flyway does with `postgresql.transactional.lock=false` |
+| History row of a migration in a transaction | Written in a second transaction after the migration commits | Written in the migration's own transaction, so one can't exist without the other |
+| `/*` comment that is never closed | Drops the rest of the file silently and reports success | Refused before anything runs |
+| `e'it\'s; ok'` with a lower-case `e` | Splits the string in the wrong place and fails | Works |
+| `repair` with a description over 200 characters | Fails | Works |
+| `COPY ... FROM STDIN`, callbacks (`beforeMigrate.sql` and so on), script files (`.sh`, `.py`, ...), `B` baseline files, versions with a sign (`V-1__x.sql`) | Run them | Refused before anything runs |
+| `U` undo files | Ignored silently | Ignored with a warning, like other near-miss names |
+| History rows of type `SQL_BASELINE` or `UNDO_*` | Understood | Refused |
+| No locations configured | Looks in its own installation folder | Refused |
+| `repair` and `baseline` during another run | Don't wait | Wait for the lock |
+| `validate` in JSON mode | Exits 0 even when validation fails | No JSON mode; always exits 1 on failure |
+| Statement of a failed migration | Hidden unless `-X` is given | Shown, with long placeholder values turned back into `${name}` and the database password masked |
+| A `V` version over 50 characters, or a NUL byte in a file | Fails when reached | Refused before anything runs |
+| PostgreSQL error context (`CONTEXT:`, the line inside a function) | Shown | Not shown: Blood's `pg` package drops it |
+
+## Settings
+
+- Only `flyway.toml` and `flyway.user.toml` in the working directory, or the files in `-configFiles`, are read. Flyway also looks in the home and installation folders.
+- `flyway.conf` is refused when there is no TOML file. A missing `-configFiles` file is an error; Flyway ignores it.
+- Resolvers such as `${env.NAME}` are refused everywhere. Flyway looks them up.
+- `-environments.NAME.*` flags are refused; use `-url`, `-user`, `-password` and `-schemas`.
+- Settings bloodway doesn't have are errors unless they hold Flyway's default. Unknown `FLYWAY_*` variables give a warning; Flyway ignores them.
+- Location wildcards and locations other than `filesystem:` are refused.
+- In a URL, parameters that only tune the Java driver are ignored and other unknown ones are refused. `.pgpass` is not read.
+- **TLS:** a remote connection requires a verified certificate unless the URL says `sslmode=disable` or `prefer`. With `prefer`, a server without TLS gets a plain connection, but one with a bad certificate is refused. The Java driver defaults to `prefer` and doesn't verify. A local connection uses no TLS unless the URL asks for it.
+
+## The lock
+
+Confirmed against a live Flyway, in both directions: whichever starts second waits. The key is Flyway's own (a fixed number plus Java's `hashCode` of the quoted table name), also for custom schema and table names. Flyway holds it for a transaction, `bloodway` for the session, so a transaction-mode pooler such as PgBouncer's would break it.
+
+## Untested
+
+- PostgreSQL versions other than 17.12. In Flyway, `ALTER TYPE ... ADD VALUE` counts as non-transactional before PostgreSQL 12; `bloodway` always runs it in a transaction.
+- Linux and Windows.
+- A successful TLS connection to a real certificate. Refusing a self-signed one is confirmed.
+- IPv6: Blood's `pg` package can't connect to an IPv6 address.
+- `standard_conforming_strings = off`.
+- Databases whose encoding is not UTF-8.

@@ -7,3 +7,4 @@
 *.o
 *.obj
 /bloodway
+__pycache__/

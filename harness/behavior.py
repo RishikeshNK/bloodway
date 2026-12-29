@@ -259,6 +259,46 @@ def test_info_and_validate_change_nothing():
     assert b.tables() == "" and b.sql("SELECT to_regnamespace('nope') IS NULL") == "t"
 
 
+def test_changed_client_encoding_is_refused():
+    for files in [{"V1__e.sql": "SET client_encoding = 'LATIN1';\n"}, {"V1__e.sql": "SELECT set_config('client_encoding', 'LATIN1', false);\nCREATE TABLE t AS SELECT 'é'::text;\n"}]:
+        b = Box(files)
+        for tool in (TOOL, FLYWAY):
+            fails(b.run("migrate", tool=tool), "client_encoding")
+            assert b.tables() == "flyway_schema_history" and not b.history()
+
+
+def test_files_that_cannot_run_are_refused_early():
+    for name, text, says in [("V2__n.sql", "SELECT '\0';\n", "NUL"), ("V%s__v.sql" % ("1" * 51), "SELECT 1;\n", "50 characters")]:
+        b = Box({"V1__one.sql": "CREATE TABLE one ();\n", name: text})
+        fails(b.run("migrate"), says)
+        assert b.tables() == ""
+    b = Box({"V1__one.sql": "CREATE TABLE one ();\n"})
+    os.mkfifo(b.dir / "sql" / "V2__f.sql")
+    fails(b.run("info"), "not a regular file")
+
+
+def test_locations_through_links():
+    b = Box({"V1__wrong.sql": "SELECT 1;\n", "../far/sql/V1__right.sql": "SELECT 1;\n", "../far/d/x": ""})
+    os.symlink("far/d", b.dir / "link")
+    os.symlink("sql", b.dir / "same")
+    for tool in (TOOL, FLYWAY):
+        assert "right" in ok(b.run("info", "-locations=filesystem:link/../sql", "-url=" + b.url(), "-user=" + USER, plain=True, env={"FLYWAY_PASSWORD": PW}, tool=tool))
+    ok(b.run("info", "-locations=filesystem:sql,filesystem:same", "-url=" + b.url(), "-user=" + USER, plain=True, env={"FLYWAY_PASSWORD": PW}))
+
+
+def test_secret_placeholders_are_not_printed():
+    b = Box({"V1__u.sql": "CREATE ROLE a_%s PASSWORD '${app_pw}' NOPE;\n" % PW[:8]})
+    assert "app-secret" not in fails(b.run("migrate", env={"FLYWAY_PLACEHOLDERS_APP_PW": "app-secret"}), "'${app_pw}'")
+
+
+def test_login_in_url_wins_and_bad_bytes_are_refused():
+    b = Box()
+    url = "%s?user=%s&password=%s" % (b.url(), USER, PW)
+    for tool in (TOOL, FLYWAY):
+        ok(b.run("info", "-url=" + url, "-locations=filesystem:sql", plain=True, env={"FLYWAY_USER": "nobody", "FLYWAY_PASSWORD": "x"}, tool=tool))
+    fails(b.run("info", env={"FLYWAY_TABLE": b"caf\xe9"}), "FLYWAY_TABLE", "UTF-8")
+
+
 def test_notices_are_shown():
     b = Box({"V1__n.sql": "DO $$ BEGIN RAISE NOTICE 'look here'; END $$;\n"})
     assert "look here" in ok(b.run("migrate"))

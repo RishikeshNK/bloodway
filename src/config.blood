@@ -43,11 +43,11 @@ priv const FIXED: [(str, str); 50] = [
     ("executeintransaction", "true"), ("failonmissinglocations", "false"), ("group", "false"), ("ignoremigrationpatterns", "*:future"),
     ("initsql", ""), ("installedby", ""), ("jardirs", "*"), ("licensekey", "*"), ("loggers", "*"), ("migrationresolvers", ""), ("mixed", "false"),
     ("outputqueryresults", "*"), ("placeholderprefix", r"${"), ("placeholderreplacement", "true"), ("placeholderseparator", ":"),
-    ("placeholdersuffix", "}"), ("repeatablesqlmigrationprefix", "r"), ("reportenabled", "false"), ("reportfilename", "*"),
+    ("placeholdersuffix", "}"), ("repeatablesqlmigrationprefix", "R"), ("reportenabled", "false"), ("reportfilename", "*"),
     ("scriptplaceholderprefix", "*"), ("scriptplaceholdersuffix", "*"), ("skipdefaultcallbacks", "*"), ("skipdefaultresolvers", "false"),
-    ("skipexecutingmigrations", "false"), ("sqlmigrationprefix", "v"), ("sqlmigrationseparator", "__"), ("sqlmigrationsuffixes", ".sql"),
+    ("skipexecutingmigrations", "false"), ("sqlmigrationprefix", "V"), ("sqlmigrationseparator", "__"), ("sqlmigrationsuffixes", ".sql"),
     ("stream", "*"), ("tablespace", ""), ("target", "latest"), ("token", "*"), ("undosqlmigrationprefix", "*"),
-    ("validatemigrationnaming", "false"), ("validateonmigrate", "true"), ("baselinemigrationprefix", "b"),
+    ("validatemigrationnaming", "false"), ("validateonmigrate", "true"), ("baselinemigrationprefix", "B"),
 ]
 
 /// `[flyway.x]` tables for commands bloodway doesn't have.
@@ -55,19 +55,35 @@ priv const OTHER_COMMANDS: [str; 14] = [
     "add", "check", "clean", "deploy", "diff", "difftext", "generate", "init", "model", "oracle", "prepare", "snapshot", "sqlserver", "undo",
 ]
 
-/// Checks `key` and stores `value` under it in lower case, replacing an earlier source's value.
+/// Checks `key` and stores `value` under it in lower case.
 priv fn set(mut into: Map<str, str>, key: str, value: str) fails { bloodway.fault.Fault } {
     let k = std.text.lower(key)
     for fixed in FIXED {
         if fixed.0 != k { continue }
-        if fixed.1 == "*" || std.text.eq_ignore_ascii_case(fixed.1, value) { return }
+        // A migration prefix in the other case names other files.
+        let same = fixed.1 == value || !k.contains("prefix") && std.text.eq_ignore_ascii_case(fixed.1, value)
+        if fixed.1 == "*" || same { return }
         let only = if fixed.1 == "" { "leave it out" } else { "only \"${fixed.1}\" is" }
         fail bloodway.fault.Fault { message: "Flyway setting \"$key\" is not supported by bloodway with this value; $only" }
     }
     if !one_of(SUPPORTED, k) && !k.starts_with("placeholders.") && !k.starts_with("environments.") {
         fail bloodway.fault.Fault { message: "unknown setting \"$key\"" }
     }
+    if has_resolver(value) { fail bloodway.fault.Fault { message: "setting \"$key\": resolvers such as $${env.NAME} are not supported" } }
+    if into.contains(k) { fail bloodway.fault.Fault { message: "setting \"$key\" is given twice" } }
     into.insert(k, value.clone())
+}
+
+/// Whether `text` has something like `${env.NAME}`, which Flyway would look up.
+priv fn has_resolver(text: str) -> bool {
+    let parts = text.split(r"${")
+    for i in 1..parts.len() { if parts[i].contains("}") && before(parts[i], "}").contains(".") { return true } }
+    false
+}
+
+/// Adds `from` to `into`, whose values it beats.
+pub fn merge(mut into: Map<str, str>, from: Map<str, str>) {
+    for (key, value) in from.entries() { into.insert(key.clone(), value.clone()) }
 }
 
 /// Lists are held one item per line, so a flyway.toml path may contain a comma.
@@ -85,16 +101,15 @@ pub fn from_args(args: Vec<str>) -> Args fails { bloodway.fault.Fault } {
         if arg == "--version" || arg == "-v" { out.command = "version"; return out }
         if arg.starts_with("-") {
             let key = before(arg[1..].clone(), "=")
-            // Only the name is repeated: the value may be a password.
-            if key.len() + 1 == arg.len() { fail bloodway.fault.Fault { message: "flag -$key needs a value: -$key=..." } }
+            // Nothing without a "=" is repeated: after "-password= x" it may be the password.
+            if key.len() + 1 == arg.len() { fail bloodway.fault.Fault { message: "every flag needs a value, with no space around the \"=\": -name=value" } }
+            if std.text.lower(key).starts_with("environments.") { fail bloodway.fault.Fault { message: "flag -$key is not supported; use -url, -user, -password or -schemas" } }
             set_text(mut out.settings, key, arg[(key.len() + 2)..].clone())?
             continue
         }
         if !one_of(["migrate", "info", "validate", "baseline", "repair", "help", "version"], arg) {
-            let known = "expected migrate, info, validate, baseline or repair"
-            // Anything else could be a mistyped URL with a password in it.
-            let plain = std.text.skip_bytes(arg, 0, { b => std.text.is_ascii_alpha(b) }) == arg.len()
-            fail bloodway.fault.Fault { message: if plain { "unknown command \"$arg\"; $known" } else { "unexpected argument; $known" } }
+            let what = if one_of(["clean", "undo", "check"], arg) { "$arg is not supported" } else { "unknown command" }
+            fail bloodway.fault.Fault { message: "$what; expected migrate, info, validate, baseline or repair" }
         }
         if out.command != "" { fail bloodway.fault.Fault { message: "give one command, not both \"${out.command}\" and \"$arg\"" } }
         out.command = arg.clone()
@@ -128,22 +143,33 @@ pub fn add_toml(mut into: Map<str, str>, text: str, file: str) fails { bloodway.
         // The parser's own message may quote the line, and the line may hold a password.
         e => fail bloodway.fault.Fault { message: "$file: invalid TOML at line ${e.line}, column ${e.col}" }
     }
-    if doc.get_table("flyway") is .Some(t) { add_table(mut into, t, "", file)? }
-    if doc.get_table("environments") is .Some(t) { add_table(mut into, t, "environments.", file)? }
+    let own: Map<str, str> = Map.new()
+    if doc.get("flyway") is .Some(t) { add_table(mut own, t, "", file)? }
+    if doc.get("environments") is .Some(t) { add_table(mut own, t, "environments.", file)? }
+    merge(mut into, own)
 }
 
 priv fn add_table(mut into: Map<str, str>, table: toml.Value, prefix: str, file: str) fails { bloodway.fault.Fault } {
-    let toml.Value.Table(entries) = table else { return }
+    let toml.Value.Table(entries) = table else { fail bloodway.fault.Fault { message: "$file: [flyway] and [environments] must be tables" } }
     for e in entries {
         let key = "$prefix${e.key}"
-        if prefix == "" && one_of(OTHER_COMMANDS, std.text.lower(e.key)) { continue }
+        let low = std.text.lower(e.key)
+        if prefix == "" && one_of(["url", "user", "password", "schemas", "configfiles"], low) {
+            fail bloodway.fault.Fault { message: "$file: \"$key\" does not belong in [flyway]; url, user, password and schemas go in [environments.NAME]" }
+        }
+        let is_list = one_of(LISTS, low) && !prefix.starts_with("placeholders.")
         let value = match e.value {
-            .Table(_) => { add_table(mut into, e.value, "$key.", file)?; continue }
-            .Array(items) => {
+            .Table(_) => {
+                if prefix != "" || !one_of(OTHER_COMMANDS, low) { add_table(mut into, e.value, "$key.", file)? }
+                continue
+            }
+            .Array(items) if is_list => {
                 let texts: Vec<str> = []
                 for i in items { texts.push(scalar(i, key, file)?) }
                 std.text.join(texts, "\n")
             }
+            _ if is_list => fail bloodway.fault.Fault { message: "$file: \"$key\" must be a list" },
+            _ if prefix == "environments." => fail bloodway.fault.Fault { message: "$file: [environments.${e.key}] must be a table" },
             _ => scalar(e.value, key, file)?,
         }
         try { set(mut into, key, value)? } catch { bloodway.fault.Fault { message } => fail bloodway.fault.Fault { message: "$file: $message" } }
@@ -178,9 +204,6 @@ pub fn build(settings: Map<str, str>, allow_remote: bool) -> Config fails { bloo
         if !key.starts_with(prefix) { continue }
         exists = true
         let name = key[prefix.len()..].clone()
-        if value.contains(r"${") {
-            fail bloodway.fault.Fault { message: "environment \"$environment\": resolvers such as $${env.NAME} are not supported in \"$name\"; use a FLYWAY_* variable or a flag" }
-        }
         if one_of(["displayname", "driver"], name) { continue }
         if !one_of(["url", "user", "password", "schemas"], name) {
             fail bloodway.fault.Fault { message: "environment \"$environment\": setting \"$name\" is not supported" }
@@ -211,6 +234,13 @@ pub fn build(settings: Map<str, str>, allow_remote: bool) -> Config fails { bloo
     }
 }
 
+/// `text` with long placeholder values turned back into their names, since they may be secrets.
+pub fn Config.unfill(c: Config, text: str) -> str {
+    let out = text.clone()
+    for (name, value) in c.placeholders.entries() { if value.len() >= 6 { out = out.replace(value, "$${$name}") } }
+    out
+}
+
 priv fn boolean(settings: Map<str, str>, key: str, otherwise: bool) -> bool fails { bloodway.fault.Fault } {
     match std.text.lower(settings.get_cloned_str(key) ?? "$otherwise") {
         "true" => true,
@@ -221,11 +251,9 @@ priv fn boolean(settings: Map<str, str>, key: str, otherwise: bool) -> bool fail
 
 /// localhost, 127.x.x.x or ::1. A name that merely starts with "127." is not local.
 pub fn is_local(host: str) -> bool {
-    let h = std.text.lower(host)
-    let parts = h.split(".")
-    let quad = parts.len() == 4 && parts[0] == "127"
-    for p in parts { quad = quad && p.len() > 0 && p.len() < 4 && std.text.skip_bytes(p, 0, { b => std.text.is_ascii_digit(b) }) == p.len() }
-    quad || h == "localhost" || h == "::1"
+    if std.text.lower(host) == "localhost" || host == "::1" { return true }
+    let ip = std.sys.Ipv4Addr.parse(host) ?? { return false }
+    ip.octets()[0] == 127
 }
 
 /// JDBC parameters that only tune the Java driver.
@@ -233,7 +261,7 @@ priv const DRIVER_ONLY: [str; 7] = [
     "assumeMinServerVersion", "binaryTransfer", "defaultRowFetchSize", "loggerLevel", "prepareThreshold", "reWriteBatchedInserts", "tcpKeepAlive",
 ]
 
-/// Reads `jdbc:postgresql://` and `postgresql://` URLs. `user` and `password` win over the URL's.
+/// Reads `jdbc:postgresql://` and `postgresql://` URLs. A login in the URL wins, as in the Java driver.
 pub fn connection(url: str, user: str, password: str) -> pg.Config fails { bloodway.fault.Fault } {
     let plain = if url.starts_with("jdbc:") { url[5..].clone() } else { url.clone() }
     if !plain.starts_with("postgresql://") && !plain.starts_with("postgres://") {
@@ -241,6 +269,7 @@ pub fn connection(url: str, user: str, password: str) -> pg.Config fails { blood
     }
     let bad = "the database URL is not valid; expected jdbc:postgresql://HOST:PORT/DATABASE"
     let view = std.url.parse_view(plain) ?? { fail bloodway.fault.Fault { message: bad } }
+    if view.fragment is .Some(_) { fail bloodway.fault.Fault { message: "the database URL holds a \"#\"; write it as %23" } }
     let host = view.host.to_owned()
     if host.starts_with("[") && host.ends_with("]") { host = host[1..(host.len() - 1)].clone() }
     let login = view.userinfo.to_owned()
@@ -265,7 +294,7 @@ pub fn connection(url: str, user: str, password: str) -> pg.Config fails { blood
             "options" => db.options = "${db.options} $value",
             "connectTimeout" | "connect_timeout" => {
                 let seconds = std.text.parse_u64(value) ?? { fail bloodway.fault.Fault { message: "URL parameter \"$name\" is not a whole number" } }
-                db.connect_timeout_ms = seconds * 1000
+                db.connect_timeout_ms = std.num.min(seconds, 86400) * 1000
             }
             "ssl" => if value != "false" { db.sslmode = .VerifyFull },
             "sslmode" => db.sslmode = match value {
@@ -275,11 +304,14 @@ pub fn connection(url: str, user: str, password: str) -> pg.Config fails { blood
                 "verify-full" => .VerifyFull,
                 _ => fail bloodway.fault.Fault { message: "sslmode must be disable, prefer, require or verify-full" },
             },
-            _ => if !one_of(DRIVER_ONLY, name) { fail bloodway.fault.Fault { message: "URL parameter \"$name\" is not supported" } },
+            _ => if !one_of(DRIVER_ONLY, name) {
+                // Not repeated: an unescaped "&" or "?" in a password ends up here.
+                fail bloodway.fault.Fault { message: "the database URL has a parameter that is not supported; write any & ? # or % inside a value as %26 %3F %23 %25" }
+            },
         }
     }
-    if user != "" { db.user = user.clone() }
-    if password != "" { db.password = password.clone() }
+    if db.user == "" { db.user = user.clone() }
+    if db.password == "" { db.password = password.clone() }
     if db.user == "" { fail bloodway.fault.Fault { message: "no database user: set -user, FLYWAY_USER or user in flyway.toml" } }
     if db.database == "" { db.database = db.user.clone() }
     db

@@ -56,7 +56,7 @@ pub fn find_home(mut c: pg.Conn, config: bloodway.config.Config) -> Home
     if schema == "" { fail bloodway.fault.Fault { message: "no current schema: the search_path names none that exists. Set -defaultSchema" } }
     let schemas: Vec<str> = []
     if !config.schemas.contains(schema) { schemas.push(schema.clone()) }
-    for s in config.schemas { schemas.push(s.clone()) }
+    for s in config.schemas { if !schemas.contains(s) { schemas.push(s.clone()) } }
     Home {
         schema, schemas, table: config.table.clone(), database: facts[0][1].clone() ?? "", role: facts[0][2].clone() ?? "",
         search_path: facts[0][3].clone() ?? "",
@@ -243,7 +243,7 @@ pub fn Home.lock(h: Home, mut c: pg.Conn, retries: i64)
             fail bloodway.fault.Fault { message: "another migration run still holds the lock on ${h.qualified()} after $retries retries; raise -lockRetryCount to wait longer" }
         }
         if left == retries { std.sys.Stdio.eprintln("Waiting for another migration run to release the lock on ${h.qualified()} ...") }
-        left -= 1
+        if left > 0 { left -= 1 }
         std.sys.Clock.sleep(std.time.Duration { ns: 1000000000 })
     }
 }

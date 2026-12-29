@@ -8,20 +8,13 @@ pub struct Found { pub migrations: Vec<bloodway.plan.Migration>, pub warnings: V
 pub fn find(locations: Vec<str>, values: Map<str, str>) -> Found needs { std.sys.Fs } fails { bloodway.fault.Fault } {
     if locations.len() == 0 { fail bloodway.fault.Fault { message: "no migration locations: set -locations=filesystem:DIR, FLYWAY_LOCATIONS or locations in flyway.toml" } }
     let out = Found { migrations: [], warnings: [] }
-    for root in roots(locations)? {
-        let real = std.sys.Fs.resolve(root) ?? ""
-        if real == "" || !is_dir(real) {
-            out.warnings.push("location filesystem:$root is not a directory; skipping it")
-            continue
-        }
-        walk(mut out, real, "", [], values)?
-    }
+    for root in roots(locations, mut out.warnings)? { walk(mut out, root, "", [], values)? }
     bloodway.plan.sort(mut out.migrations)?
     out
 }
 
 /// Directory paths without duplicates or folders inside other locations, which would find files twice.
-priv fn roots(locations: Vec<str>) -> Vec<str> fails { bloodway.fault.Fault } {
+priv fn roots(locations: Vec<str>, mut warnings: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { bloodway.fault.Fault } {
     let paths: Vec<str> = []
     for l in locations {
         let path = l.clone()
@@ -29,13 +22,14 @@ priv fn roots(locations: Vec<str>) -> Vec<str> fails { bloodway.fault.Fault } {
             fail bloodway.fault.Fault { message: "location \"$l\" is not supported; only filesystem: locations are" }
         }
         if path.contains("*") || path.contains("?") { fail bloodway.fault.Fault { message: "location \"$l\": wildcards are not supported" } }
-        paths.push(std.path.normalize(path))
+        let real = std.sys.Fs.resolve(path) ?? ""
+        if real == "" || !is_dir(real) { warnings.push("location $l is not a directory; skipping it") } else { paths.push(real) }
     }
     paths.sort()
     let kept: Vec<str> = []
     for p in paths {
         let inside = false
-        for k in kept { inside = inside || k == "." && !p.starts_with("/") && !p.starts_with("..") || "$p/".starts_with("$k/") }
+        for k in kept { inside = inside || "$p/".starts_with("$k/") }
         if !inside { kept.push(p.clone()) }
     }
     kept
@@ -61,7 +55,9 @@ priv fn walk(mut out: Found, root: str, below: str, parents: Vec<str>, values: M
             if !e.name.starts_with(".") { walk(mut out, root, "$below${e.name}/", line, values)? }
             continue
         }
-        match bloodway.names.parse(e.name) {
+        let name = bloodway.names.parse(e.name)
+        if e.kind == std.sys.FileKind.Other && !(name is .Ignored(_)) { fail bloodway.fault.Fault { message: "$path is not a regular file" } }
+        match name {
             .Ignored(why) => if why != "" { out.warnings.push("ignoring $path: $why") },
             .Unsupported(why) => fail bloodway.fault.Fault { message: "$path: $why" },
             .Versioned { version, description } => out.migrations.push(load(path, "$below${e.name}", .Some(version.clone()), description, values)?),
@@ -77,6 +73,8 @@ priv fn load(path: str, script: str, version: Option<bloodway.version.Version>, 
         std.sys.IoError { .. } => fail bloodway.fault.Fault { message: "cannot read $path" }
         std.Malformed { .. } => fail bloodway.fault.Fault { message: "$path is not valid UTF-8" }
     }
+    // PostgreSQL can't take one, and the file would otherwise fail only after earlier ones had run.
+    if text.contains("\0") { fail bloodway.fault.Fault { message: "$path holds a NUL byte" } }
     let raw_checksum = bloodway.checksum.of(text)
     if version is .None { text = fill(text, path, values)? }
     let conf = "$path.conf"
