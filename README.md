@@ -11,6 +11,7 @@ It is written in [Blood](https://github.com/anomalyco/blood) and compared, case 
 Needs Blood 0.0.26 exactly (pinned in `package.blood`).
 
     scripts/build.sh      # writes ./bloodway
+    scripts/demo.sh       # tries it on a throwaway database, then has Flyway validate the result
 
 ## Use
 
