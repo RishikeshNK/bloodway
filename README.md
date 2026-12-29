@@ -64,6 +64,8 @@ The names are Flyway's. A flag beats a variable, which beats the config file.
 
 Any other Flyway setting is refused unless it has Flyway's default value. Unknown `FLYWAY_*` variables only give a warning. As in Flyway, TOML outside `[flyway]` and `[environments]` is not looked at.
 
+As under Flyway, the session uses this machine's time zone (or `TZ`), not the server's.
+
 Database URLs may be `jdbc:postgresql://host:port/db` or `postgresql://user:password@host:port/db`. Prefer `FLYWAY_PASSWORD` to `-password` or a password in the URL: other users of the machine can see a process's arguments.
 
 ## When a migration fails

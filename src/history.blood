@@ -238,18 +238,37 @@ pub fn Home.lock(h: Home, mut c: pg.Conn, retries: i64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { pg.Error, std.Malformed, bloodway.fault.Fault }
 {
     let left = retries
+    let told = false
     while ask_one(mut c, "SELECT pg_catalog.pg_try_advisory_lock(${h.lock_key()})", [])? != "t" {
         if left == 0 {
             fail bloodway.fault.Fault { message: "another migration run still holds the lock on ${h.qualified()} after $retries retries; raise -lockRetryCount to wait longer" }
         }
-        if left == retries { std.sys.Stdio.eprintln("Waiting for another migration run to release the lock on ${h.qualified()} ...") }
+        if !told { std.sys.Stdio.eprintln("Waiting for another migration run to release the lock on ${h.qualified()} ...") }
+        told = true
         if left > 0 { left -= 1 }
         std.sys.Clock.sleep(std.time.Duration { ns: 1000000000 })
     }
 }
 
-pub fn Home.unlock(h: Home, mut c: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { pg.Error, std.Malformed } {
-    let _ = ask(mut c, "SELECT pg_catalog.pg_advisory_unlock(${h.lock_key()})", [])?
+pub fn Home.unlock(h: Home, mut c: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { pg.Error, std.Malformed, bloodway.fault.Fault } {
+    if ask_one(mut c, "SELECT pg_catalog.pg_advisory_unlock(${h.lock_key()})", [])? != "t" { fail pooled() }
+}
+
+priv fn pooled() -> bloodway.fault.Fault {
+    bloodway.fault.Fault { message: "the server connection changed between two transactions, so the migration lock can't work; connect to PostgreSQL directly or through a session-mode pooler" }
+}
+
+/// Fails if `main` goes through a transaction-mode pooler: a transaction on `work` then takes the server connection it had.
+pub fn check_direct(mut main: pg.Conn, mut work: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { pg.Error, std.Malformed, bloodway.fault.Fault } {
+    let pid = ask_one(mut main, "SELECT pg_catalog.pg_backend_pid()", [])?
+    let _ = work.simple_query("BEGIN")?
+    if ask_one(mut main, "SELECT pg_catalog.pg_backend_pid()", [])? != pid { fail pooled() }
+    let _ = work.simple_query("ROLLBACK")?
+}
+
+/// Keeps the server from closing a connection that is idle while the other one works, which would drop the lock.
+pub fn stay_open(mut c: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let _ = c.simple_query("SELECT pg_catalog.set_config(name, '0', false) FROM pg_catalog.pg_settings WHERE name = 'idle_session_timeout'")?
 }
 
 /// Puts back the role and search_path the connection began with, the home schema first in the path.

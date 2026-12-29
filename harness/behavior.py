@@ -3,6 +3,7 @@
 refusals, settings and password leaks. Usage: harness/behavior.py [TEXT] (only tests containing TEXT)
 """
 import itertools, os, re, signal, subprocess, sys, time, traceback
+import pooler
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -215,7 +216,7 @@ def test_concurrent_index_works_without_flags():
 
 def test_failed_concurrent_index_leaves_a_failed_row():
     b = Box({"V1__one.sql": "CREATE TABLE one (a int);\nINSERT INTO one VALUES (1), (1);\n", "V2__i.sql": "CREATE UNIQUE INDEX CONCURRENTLY i ON one (a);\n"})
-    fails(b.run("migrate"), "V2__i.sql", "could not create unique index", "outside a transaction")
+    fails(b.run("migrate"), "V2__i.sql", "could not create unique index", "may have taken effect")
     assert b.history() == "1:1:true 2:2:false"
     fails(b.run("migrate"), "failed migration to version 2")
     fails(b.run("migrate", tool=FLYWAY), "failed migration to version 2")
@@ -297,6 +298,84 @@ def test_login_in_url_wins_and_bad_bytes_are_refused():
     for tool in (TOOL, FLYWAY):
         ok(b.run("info", "-url=" + url, "-locations=filesystem:sql", plain=True, env={"FLYWAY_USER": "nobody", "FLYWAY_PASSWORD": "x"}, tool=tool))
     fails(b.run("info", env={"FLYWAY_TABLE": b"caf\xe9"}), "FLYWAY_TABLE", "UTF-8")
+
+
+OUTSIDE = "executeInTransaction=false\n"
+
+
+def test_long_repeatable_description_runs_once():
+    for tool in (TOOL, FLYWAY):
+        b = Box({"V1__log.sql": "CREATE TABLE log ();\n", "R__%s.sql" % ("x" * 210): "INSERT INTO log DEFAULT VALUES;\n"})
+        ok(b.run("migrate", tool=tool))
+        assert b.sql("SELECT count(*) FROM log") == "1"
+        fails(b.run("migrate", tool=tool))
+
+
+def test_scripts_with_their_own_transactions_match_flyway():
+    scripts = [
+        ("BEGIN; CREATE TABLE a ();", OUTSIDE), ("BEGIN; CREATE TABLE a (); COMMIT; CREATE TABLE c ();", OUTSIDE),
+        ("CREATE TABLE a (); SET default_transaction_read_only = on; COMMIT;", None),
+        ("CREATE TABLE a (); SET default_transaction_read_only = on; COMMIT; SELECT 1;", None),
+        ("CREATE TABLE a (); ROLLBACK; CREATE TABLE c ();", None), ("CREATE TABLE a (); COMMIT; CREATE TABLE c (); SELECT 1/0;", None), ("-- nothing\n", None),
+    ]
+    for script, conf in scripts:
+        seen = []
+        for tool in (TOOL, FLYWAY):
+            b = Box({"V1__a.sql": script})
+            if conf:
+                b.write({"V1__a.sql.conf": conf})
+            code, out = b.run("migrate", tool=tool)
+            assert not (tool == TOOL and code and "a" in b.tables().split()) or "may have taken effect" in out, out
+            seen.append((code, b.history(), b.tables()))
+        assert seen[0] == seen[1], (script, seen)
+
+
+def test_idle_session_timeout_does_not_lose_the_lock():
+    b = Box({"V1__log.sql": "CREATE TABLE log ();\n", "V2__s.sql": "INSERT INTO log DEFAULT VALUES;\nSELECT pg_sleep(2);\n", "V2__s.sql.conf": OUTSIDE})
+    b.sql("ALTER DATABASE %s SET idle_session_timeout = '700ms'" % b.db)
+    ok(b.run("migrate"))
+    assert b.sql("SELECT count(*) FROM log") == "1" and b.history() == "1:1:true 2:2:true"
+
+
+def test_closed_output_does_not_stop_a_migration():
+    b = Box({"V1__n.sql": "DO $$ BEGIN RAISE NOTICE 'one'; END $$;\nSELECT pg_sleep(0.5);\nDO $$ BEGIN RAISE NOTICE 'two'; END $$;\nCREATE TABLE last ();\n",
+             "V1__n.sql.conf": OUTSIDE, "V2__m.sql": "CREATE TABLE more ();\n"})
+    p = b.start("migrate")
+    p.stdout.close()
+    assert p.wait(timeout=60) == 0 and b.history() == "1:1:true 2:2:true" and b.tables() == "flyway_schema_history last more"
+
+
+def test_dates_mean_the_same_as_under_flyway():
+    script = "CREATE TABLE t AS SELECT '01/02/2020 00:00'::timestamptz AS at, current_setting('DateStyle') AS style, current_setting('TimeZone') AS zone;\n"
+    for env in ({}, {"TZ": "Asia/Kolkata"}):
+        seen = []
+        for tool in (TOOL, FLYWAY):
+            b = Box({"V1__t.sql": script})
+            for setting in ("DateStyle = 'SQL, DMY'", "TimeZone = 'Pacific/Apia'"):
+                b.sql("ALTER DATABASE %s SET %s" % (b.db, setting))
+            ok(b.run("migrate", tool=tool, env=env))
+            seen.append(b.sql("SELECT extract(epoch FROM at), style, zone FROM t"))
+        assert seen[0] == seen[1], seen
+
+
+def test_transaction_mode_pooler_is_refused():
+    b = Box({"V1__t.sql": "CREATE TABLE t ();\n"})
+    hba = TMP / "data" / "pg_hba.conf"
+    hba.write_text("host %s all 127.0.0.1/32 trust\n" % b.db + hba.read_text())  # the pooler can't do SCRAM
+    b.sql("SELECT pg_reload_conf()")
+    time.sleep(0.3)
+    for newest_first in (False, True):
+        pool = pooler.Pool(int(PORT), USER, b.db, newest_first)
+        fails(b.run("migrate", "-url=jdbc:postgresql://127.0.0.1:%d/%s" % (pool.port, b.db), "-user=" + USER, "-locations=filesystem:sql", plain=True, env={"FLYWAY_PASSWORD": PW}), "session-mode")
+        assert b.tables() == ""
+
+
+def test_waiting_is_said_once():
+    b = Box({"V1__s.sql": SLOW % 3})
+    first = b.start("migrate")
+    b.sleeping()
+    assert ok(b.run("migrate", "-lockRetryCount=-1")).count("Waiting for") == 1
+    ok(finish(first))
 
 
 def test_notices_are_shown():

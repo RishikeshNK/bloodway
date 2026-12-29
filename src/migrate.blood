@@ -43,6 +43,8 @@ pub fn run(m: bloodway.plan.Migration, rank: i64, home: bloodway.history.Home, c
         script: m.script.clone(), checksum: .Some(m.checksum), execution_ms: 0, success: true,
     }
     let waits = false
+    // Whether anything ran outside bloodway's transaction, also because the script ended it.
+    let split = !in_transaction
     for s in statements {
         waits = waits || s.waits_for_others
         // Not only for the first statement: a script may commit by itself, and the Java driver then starts another.
@@ -67,18 +69,20 @@ pub fn run(m: bloodway.plan.Migration, rank: i64, home: bloodway.history.Home, c
                 entry.execution_ms = elapsed_ms(start)
                 home.add(mut main, rank, entry)?
             }
-            let after = if in_transaction { "failed and was rolled back" } else { "failed; it ran outside a transaction, so earlier statements in the file took effect" }
+            let after = if split { "failed; not all of it ran in one transaction, so earlier statements in the file may have taken effect" } else { "failed and was rolled back" }
             fail Broken { message: "${title(m)} $after\n  file:      ${m.path}\n  line:      $line\n${config.unfill("  statement: ${s.text.trim()}\n$problem")}" }
         }
+        split = split || work.tx_status() == pg.TxStatus.Idle
         for n in work.drain_notices() { std.sys.Stdio.eprintln(bloodway.fault.hide("${n.severity}: ${n.message}", config.db.password)) }
     }
     entry.execution_ms = elapsed_ms(start)
-    if !in_transaction {
-        home.add(mut main, rank, entry)?
-        return
-    }
-    if work.tx_status() == pg.TxStatus.Idle { let _ = work.simple_query("BEGIN")? }
     try {
+        if split || work.tx_status() == pg.TxStatus.Idle {
+            // Like Flyway: keep what the script left open, then record it from outside, where no setting of the script's gets in the way.
+            if work.tx_status() != pg.TxStatus.Idle { let _ = work.simple_query("COMMIT")? }
+            home.add(mut main, rank, entry)?
+            return
+        }
         // The script may have switched to a role that can't write the history table.
         let _ = work.simple_query("SET LOCAL SESSION AUTHORIZATION DEFAULT")?
         let _ = work.simple_query("SET LOCAL ROLE \"${home.role.replace("\"", "\"\"")}\"")?
@@ -87,7 +91,7 @@ pub fn run(m: bloodway.plan.Migration, rank: i64, home: bloodway.history.Home, c
     } catch {
         pg.Error.Server(e) => {
             if work.tx_status() != pg.TxStatus.Idle { let _ = work.simple_query("ROLLBACK") ?? [] }
-            fail Broken { message: "${title(m)} failed when it was committed, and was rolled back\n  file:      ${m.path}\n${config.unfill(details(e))}" }
+            fail Broken { message: "${title(m)} failed when it was committed${if split { "; earlier statements in the file may have taken effect" } else { ", and was rolled back" }}\n  file:      ${m.path}\n${config.unfill(details(e))}" }
         }
         _ => ?
     }

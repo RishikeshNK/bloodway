@@ -163,6 +163,12 @@ test "splits only at real statement ends" {
     for c in cases { std.test.assert_eq(c.0, pieces(c.0), c.1) }
 }
 
+test "an E string goes on after a line break" {
+    assert bloodway.splitter.split(r#"SELECT E'a'
+  'it\'s; ok'; SELECT 2"#)?.len() == 2
+    assert bloodway.splitter.split("SELECT E'a' ; SELECT 'b\\'; SELECT 3")?.len() == 3
+}
+
 test "finds statements that can't run in a transaction" {
     for sql in [
         "create index concurrently i on t(a)", "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS i ON t(a)", "drop /* x */ index\nconcurrently i",

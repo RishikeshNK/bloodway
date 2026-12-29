@@ -48,6 +48,9 @@ priv fn report(message: str, password: str) -> u8 needs { std.sys.Stdio } {
 
 priv fn say(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$text\n")? }
 
+/// Like `say`, but goes on if nobody is reading.
+priv fn tell(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$text\n") ?? {} }
+
 /// `password` is filled in as soon as it is known, so that `main` can keep it out of errors.
 priv fn start(mut password: str)
     needs { std.sys.Host }
@@ -59,8 +62,11 @@ priv fn start(mut password: str)
     if args.json && args.command != "info" { fail bloodway.fault.Fault { message: "--json only works with info" } }
     let config = bloodway.config.build(settings(args)?, args.allow_remote)?
     password = config.db.password.clone()
+    // As the Java driver does, so dates and times in a script mean the same as under Flyway.
+    config.db.options = "${config.db.options}${bloodway.config.option("DateStyle", "ISO")}${bloodway.config.option("TimeZone", time_zone()?)}"
     let main = pg.connect(config.db)?
     defer main.close()
+    bloodway.history.stay_open(mut main)?
     let home = bloodway.history.find_home(mut main, config)?
     if args.command == "baseline" { return baseline(config, home, mut main)? }
     let values = placeholders(config, home)?
@@ -111,6 +117,18 @@ priv fn variables() -> Vec<(str, str)> needs { std.sys.Env } fails { bloodway.fa
         out.push((name.clone(), std.bytes.to_str(e.value) ?? { fail bloodway.fault.Fault { message: "variable $name is not valid UTF-8" } }))
     }
     out
+}
+
+/// The name of this machine's time zone.
+priv fn time_zone() -> str needs { std.sys.Env, std.sys.Fs } fails { bloodway.fault.Fault } {
+    let set = std.sys.Env.var("TZ") ?? ""
+    if set != "" { return (set.strip_prefix(":") ?? set).clone() }
+    let link = std.sys.Fs.resolve("/etc/localtime") ?? { return "UTC" }
+    let at = link.find("/zoneinfo/") ?? link.len()
+    if at < link.len() { return link[(at + 10)..].clone() }
+    // Debian's name for it, for when /etc/localtime is a copy.
+    let name = std.sys.Fs.read_text("/etc/timezone") ?? { fail bloodway.fault.Fault { message: "cannot tell this machine's time zone; set TZ, for example TZ=UTC" } }
+    name.trim().clone()
 }
 
 /// The configured placeholders plus the ones Flyway provides. `flyway:filename` is added per file.
@@ -165,19 +183,23 @@ priv fn validate(config: bloodway.config.Config, home: bloodway.history.Home, fi
 }
 
 priv fn migrate(config: bloodway.config.Config, home: bloodway.history.Home, files: Vec<bloodway.plan.Migration>, values: Map<str, str>, mut main: pg.Conn)
-    needs { std.sys.Host } fails { pg.Error, std.Malformed, std.sys.IoError, bloodway.fault.Fault, bloodway.migrate.Broken }
+    needs { std.sys.Host } fails { pg.Error, std.Malformed, bloodway.fault.Fault, bloodway.migrate.Broken }
 {
     let history = read_history(home, mut main)?
     let rows = bloodway.plan.rows(files, history, config.out_of_order)
     check(bloodway.plan.problems(rows, files, history, true))?
     bloodway.migrate.check_supported(files, bloodway.plan.pending(rows), values)?
 
-    home.lock(mut main, config.lock_retries)?
-    for line in home.prepare(mut main, .None)? { say(line)? }
     // Migrations run on their own connection, so nothing in them can release the lock.
     let work = pg.connect(config.db)?
     defer work.close()
-    let count: u64 = 0
+    bloodway.history.stay_open(mut work)?
+    bloodway.history.check_direct(mut main, mut work)?
+    // Nobody reading the output is no reason to stop halfway through a migration.
+    std.sys.Process.ignore_sigpipe()
+    home.lock(mut main, config.lock_retries)?
+    for line in home.prepare(mut main, .None)? { tell(line) }
+    let ran: Vec<u64> = []
     while true {
         // Another run may have applied something while this one waited for the lock.
         for a in home.read(mut main, if history.len() > 0 { history[history.len() - 1].rank } else { -1 })? { history.push(a.clone()) }
@@ -185,19 +207,20 @@ priv fn migrate(config: bloodway.config.Config, home: bloodway.history.Home, fil
         for r in now {
             if r.state == bloodway.plan.State.Failed || r.state == bloodway.plan.State.FailedMissing { check(bloodway.plan.problems(now, files, history, true))? }
         }
-        let pending = bloodway.plan.pending(now)
+        // A description too long for its history row never matches it, and would run forever.
+        let pending = [i for i in bloodway.plan.pending(now) if !ran.contains(i)]
         if pending.len() == 0 { break }
         let next = pending[0]
         let start = std.sys.Clock.now()
         bloodway.migrate.run(files[next], if history.len() > 0 { history[history.len() - 1].rank + 1 } else { 1 }, home, config, values, mut main, mut work)?
-        say("Applied ${bloodway.migrate.title(files[next])} (${(std.sys.Clock.now() - start) / 1000000} ms)")?
-        count += 1
+        tell("Applied ${bloodway.migrate.title(files[next])} (${(std.sys.Clock.now() - start) / 1000000} ms)")
+        ran.push(next)
         // Let another run in between migrations, as Flyway does.
         home.unlock(mut main)?
         home.lock(mut main, config.lock_retries)?
     }
     home.unlock(mut main)?
-    say(if count == 0 { "Schema \"${home.schema}\" is up to date. No migration necessary." } else { "Successfully applied $count migrations to schema \"${home.schema}\"" })?
+    tell(if ran.len() == 0 { "Schema \"${home.schema}\" is up to date. No migration necessary." } else { "Successfully applied ${ran.len()} migrations to schema \"${home.schema}\"" })
 }
 
 /// Starts a history at a version, for a database whose earlier changes were made by hand.

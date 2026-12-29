@@ -16,6 +16,11 @@ Flyway's behavior won.
 |---|---|---|
 | `CREATE INDEX CONCURRENTLY` with default settings | Waits forever for its own lock's transaction | Works. If it fails, a failed row is recorded, as Flyway does with `postgresql.transactional.lock=false` |
 | History row of a migration in a transaction | Written in a second transaction after the migration commits | Written in the migration's own transaction, so one can't exist without the other |
+| A script that commits or rolls back by itself | Recorded in a separate transaction | The same. If it fails later, the message says earlier statements may have taken effect; Flyway says it was rolled back |
+| `SET TRANSACTION READ ONLY` in a migration | Works | Fails and is rolled back, because the history row is in the same transaction |
+| A statement or result row over 64 MiB | Works | Fails: a limit of Blood's `pg` package |
+| More than 1,024 notices from one statement | All shown | Only the last 1,024 |
+| A migration that changes `client_encoding` | Fails | Fails, with a clearer message |
 | `/*` comment that is never closed | Drops the rest of the file silently and reports success | Refused before anything runs |
 | `e'it\'s; ok'` with a lower-case `e` | Splits the string in the wrong place and fails | Works |
 | `repair` with a description over 200 characters | Fails | Works |
@@ -42,7 +47,9 @@ Flyway's behavior won.
 
 ## The lock
 
-Confirmed against a live Flyway, in both directions: whichever starts second waits. The key is Flyway's own (a fixed number plus Java's `hashCode` of the quoted table name), also for custom schema and table names. Flyway holds it for a transaction, `bloodway` for the session, so a transaction-mode pooler such as PgBouncer's would break it.
+Confirmed against a live Flyway, in both directions: whichever starts second waits. The key is Flyway's own (a fixed number plus Java's `hashCode` of the quoted table name), also for custom schema and table names. Flyway holds it for a transaction, `bloodway` for the session, which can't work through a transaction-mode pooler. `migrate` checks for one and stops before changing anything. This was tested with a small stand-in, not with PgBouncer itself.
+
+`bloodway` sends the session's `DateStyle` and `TimeZone` in the `options` startup field, which old poolers may reject.
 
 ## Untested
 
@@ -50,5 +57,5 @@ Confirmed against a live Flyway, in both directions: whichever starts second wai
 - Linux and Windows.
 - A successful TLS connection to a real certificate. Refusing a self-signed one is confirmed.
 - IPv6: Blood's `pg` package can't connect to an IPv6 address.
-- `standard_conforming_strings = off`.
+- `standard_conforming_strings = off`: known not to work for plain strings with backslash escapes, which are refused or fail.
 - Databases whose encoding is not UTF-8.

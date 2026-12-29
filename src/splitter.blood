@@ -205,6 +205,12 @@ pub fn split(text: str) -> Vec<Statement> fails { Error } {
             at = quote_end(s, at + 1, '\'', false)
         } else if next == '\'' && (c == 'e' || c == 'E') {
             at = quote_end(s, at + 2, '\'', true)
+            // A quote after a line break continues the same string.
+            let more = std.text.skip_bytes(text, at, { b => std.text.is_ascii_space(b) })
+            while more < s.len() && s[more] == '\'' && text[at..more].contains("\n") {
+                at = quote_end(s, more + 1, '\'', true)
+                more = std.text.skip_bytes(text, at, { b => std.text.is_ascii_space(b) })
+            }
         } else if c == '"' {
             at = name_end(s, quote_end(s, at + 1, '"', false))
         } else if c == '$' {

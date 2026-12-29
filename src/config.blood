@@ -261,6 +261,9 @@ priv const DRIVER_ONLY: [str; 7] = [
     "assumeMinServerVersion", "binaryTransfer", "defaultRowFetchSize", "loggerLevel", "prepareThreshold", "reWriteBatchedInserts", "tcpKeepAlive",
 ]
 
+/// A server setting as the connection's `options` field spells it.
+pub fn option(name: str, value: str) -> str { " -c $name=${value.replace("\\", "\\\\").replace(" ", "\\ ")}" }
+
 /// Reads `jdbc:postgresql://` and `postgresql://` URLs. A login in the URL wins, as in the Java driver.
 pub fn connection(url: str, user: str, password: str) -> pg.Config fails { bloodway.fault.Fault } {
     let plain = if url.starts_with("jdbc:") { url[5..].clone() } else { url.clone() }
@@ -290,7 +293,7 @@ pub fn connection(url: str, user: str, password: str) -> pg.Config fails { blood
             "user" => db.user = value,
             "password" => db.password = value,
             "ApplicationName" | "application_name" => db.application_name = value,
-            "currentSchema" => db.options = "${db.options} -c search_path=${value.replace("\\", "\\\\").replace(" ", "\\ ")}",
+            "currentSchema" => db.options = "${db.options}${option("search_path", value)}",
             "options" => db.options = "${db.options} $value",
             "connectTimeout" | "connect_timeout" => {
                 let seconds = std.text.parse_u64(value) ?? { fail bloodway.fault.Fault { message: "URL parameter \"$name\" is not a whole number" } }
