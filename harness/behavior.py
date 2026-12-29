@@ -277,6 +277,24 @@ def test_history_from_unsupported_flyway_features_is_refused():
     fails(b.run("migrate"), "SQL_BASELINE")
 
 
+def test_repair_accepts_long_names():
+    # Flyway 13.12 fails here: it writes the uncut description back into a 200-character column.
+    b = Box({"V1__%s.sql" % ("long_" * 45): "SELECT 1;\n"})
+    ok(b.run("migrate"))
+    fails(b.run("repair", tool=FLYWAY), "Unable to repair")
+    ok(b.run("repair")), ok(b.run("validate", tool=FLYWAY))
+
+
+def test_baseline_and_repair_wait_for_a_running_migration():
+    for command in ("baseline", "repair"):
+        b = Box({"V1__slow.sql": SLOW % 2})
+        p = b.start("migrate")
+        b.sleeping()
+        assert "Waiting for another" in b.run(command)[1]
+        ok(finish(p))
+        assert b.history() == "1:1:true"
+
+
 # --- settings, hosts and passwords ---
 
 def test_settings_priority():

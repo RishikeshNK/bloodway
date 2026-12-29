@@ -47,12 +47,10 @@ pub fn lines(rows: Vec<bloodway.plan.Row>, files: Vec<bloodway.plan.Migration>, 
             line.installed_by = history[i].installed_by.clone()
             line.execution_time = history[i].execution_ms
         }
-        if version is .Some(v) {
-            line.category = "Versioned"
-            line.version = v.text.clone()
-        } else if line.kind != "SCHEMA" {
-            line.category = "Repeatable"
-        }
+        if version is .Some(v) { line.version = v.text.clone() }
+        // Flyway leaves the category of rows it writes for itself empty.
+        if r.applied is .Some(i) && history[i].is_synthetic() { out.push(line); continue }
+        line.category = if version is .Some(_) { "Versioned" } else { "Repeatable" }
         out.push(line)
     }
     out

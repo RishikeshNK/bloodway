@@ -17,6 +17,8 @@ pub struct Config {
     /// `postgresql.transactional.lock`. Decides only whether some failures leave a history row.
     pub transactional_lock: bool,
     pub environment: str,
+    pub baseline_version: str,
+    pub baseline_description: str,
 }
 
 pub struct Args {
@@ -28,13 +30,13 @@ pub struct Args {
 
 priv const LISTS: [str; 3] = ["locations", "schemas", "configfiles"]
 
-priv const SUPPORTED: [str; 12] = [
+priv const SUPPORTED: [str; 14] = [
     "url", "user", "password", "locations", "defaultschema", "schemas", "table", "outoforder", "lockretrycount",
-    "postgresql.transactional.lock", "environment", "configfiles",
+    "postgresql.transactional.lock", "environment", "configfiles", "baselineversion", "baselinedescription",
 ]
 
 /// Flyway settings bloodway accepts only at the value given here; "*" means any value, because it changes nothing here.
-priv const FIXED: [(str, str); 52] = [
+priv const FIXED: [(str, str); 50] = [
     ("baselineonmigrate", "false"), ("batch", "*"), ("callbacklocations", ""), ("callbacks", ""), ("cherrypick", ""),
     ("cleandisabled", "*"), ("connectretries", "0"), ("connectretriesinterval", "*"), ("createschemas", "true"),
     ("detectencoding", "false"), ("driver", "*"), ("dryrunoutput", ""), ("email", "*"), ("encoding", "utf-8"), ("erroroverrides", ""),
@@ -46,7 +48,6 @@ priv const FIXED: [(str, str); 52] = [
     ("skipexecutingmigrations", "false"), ("sqlmigrationprefix", "v"), ("sqlmigrationseparator", "__"), ("sqlmigrationsuffixes", ".sql"),
     ("stream", "*"), ("tablespace", ""), ("target", "latest"), ("token", "*"), ("undosqlmigrationprefix", "*"),
     ("validatemigrationnaming", "false"), ("validateonmigrate", "true"), ("baselinemigrationprefix", "b"),
-    ("baselineversion", "*"), ("baselinedescription", "*"),
 ]
 
 /// `[flyway.x]` tables for commands bloodway doesn't have.
@@ -89,8 +90,8 @@ pub fn from_args(args: Vec<str>) -> Args fails { bloodway.fault.Fault } {
             set_text(mut out.settings, key, arg[(key.len() + 2)..].clone())?
             continue
         }
-        if !one_of(["migrate", "info", "validate", "help", "version"], arg) {
-            let known = "expected migrate, info or validate"
+        if !one_of(["migrate", "info", "validate", "baseline", "repair", "help", "version"], arg) {
+            let known = "expected migrate, info, validate, baseline or repair"
             // Anything else could be a mistyped URL with a password in it.
             let plain = std.text.skip_bytes(arg, 0, { b => std.text.is_ascii_alpha(b) }) == arg.len()
             fail bloodway.fault.Fault { message: if plain { "unknown command \"$arg\"; $known" } else { "unexpected argument; $known" } }
@@ -193,20 +194,20 @@ pub fn build(settings: Map<str, str>, allow_remote: bool) -> Config fails { bloo
     if !is_local(db.host) && !allow_remote {
         fail bloodway.fault.Fault { message: "refusing to connect to \"${db.host}\": it is not this machine. Add --allow-remote if you mean it; Blood's TLS has not been audited" }
     }
-    let locations = items(merged, "locations")
-    if locations.len() == 0 { fail bloodway.fault.Fault { message: "no migration locations: set -locations=filesystem:DIR, FLYWAY_LOCATIONS or locations in flyway.toml" } }
     let placeholders: Map<str, str> = Map.new()
     for (key, value) in merged.entries() { if key.starts_with("placeholders.") { placeholders.insert(key[13..].clone(), value.clone()) } }
     let retries = merged.get_cloned_str("lockretrycount") ?? "50"
     let table = merged.get_cloned_str("table") ?? "flyway_schema_history"
     if table == "" { fail bloodway.fault.Fault { message: "setting \"table\" is empty" } }
     Config {
-        db, locations, placeholders, table, environment,
+        db, placeholders, table, environment, locations: items(merged, "locations"),
         default_schema: merged.get_cloned_str("defaultschema") ?? "",
         schemas: items(merged, "schemas"),
         out_of_order: boolean(merged, "outoforder", false)?,
         lock_retries: std.text.parse_i64(retries) ?? { fail bloodway.fault.Fault { message: "setting \"lockRetryCount\" is not a whole number" } },
         transactional_lock: boolean(merged, "postgresql.transactional.lock", true)?,
+        baseline_version: merged.get_cloned_str("baselineversion") ?? "1",
+        baseline_description: merged.get_cloned_str("baselinedescription") ?? "<< Flyway Baseline >>",
     }
 }
 

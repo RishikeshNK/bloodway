@@ -7,7 +7,7 @@
            --quick (check bloodway alone against the saved results, without running Flyway)
 
 `check` runs every case with bloodway alone, then twice more with the tools taking turns after each
-migrate, once starting with each. All must match Flyway alone, and Flyway must match its fixture.
+change, once starting with each. All must match Flyway alone, and Flyway must match its fixture.
 
 Compared after every step: success or failure, all history columns except installed_on and
 execution_time, `pg_dump` of the schema plus user-table rows, and `info` output.
@@ -20,6 +20,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURES = ROOT / "harness" / "fixtures"
 FLYWAY = "/opt/homebrew/bin/flyway"
+CHANGES = ("migrate", "baseline", "repair")
 INFO_FIELDS = ["category", "version", "description", "type", "state", "filepath"]
 
 if "BW_PORT" not in os.environ:
@@ -75,7 +76,7 @@ def observe(db):
 
 
 def run_case(name, label, tools):
-    """Run a case's steps. `tools` take turns, switching after each migrate."""
+    """Run a case's steps. `tools` take turns, switching after each change."""
     db = re.sub(r"\W", "_", "%s_%s" % (name, label))
     work = TMP / "work" / db
     (work / "sql").mkdir(parents=True)
@@ -102,7 +103,7 @@ def run_case(name, label, tools):
             if not step["ok"]:
                 key = "flyway_says" if tool == FLYWAY else "tool_says"
                 step[key] = clean_text(output[max(output.find("ERROR"), 0):], db, work)
-            turn += command.startswith("migrate")
+            turn += command.startswith(CHANGES)
         step.update(observe(db))
         results.append(step)
     psql("postgres", "DROP DATABASE %s WITH (FORCE)" % db)
@@ -135,7 +136,7 @@ def check(name, tool, quick):
     if drift:
         problems.append((name, "Flyway no longer matches its fixture (run `record` and review)", drift))
     plans = [("tool alone", [tool])]
-    if not quick and sum(c.startswith("migrate") for c, _ in CASES[name]) and len(CASES[name]) > 1:
+    if not quick and sum(c.startswith(CHANGES) for c, _ in CASES[name]) and len(CASES[name]) > 1:
         plans += [("flyway then tool", [FLYWAY, tool]), ("tool then flyway", [tool, FLYWAY])]
     for i, (label, tools) in enumerate(plans):
         got = run_case(name, "plan%d" % i, tools)

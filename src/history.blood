@@ -143,36 +143,79 @@ priv fn Home.non_empty(h: Home, mut c: pg.Conn) -> Vec<str> needs { std.sys.Net,
     out
 }
 
-/// Creates missing schemas and the history table, in one transaction. Returns the schemas it created.
-/// Refuses if a schema already holds objects that no history explains.
-pub fn Home.create(h: Home, mut c: pg.Conn) -> Vec<str>
+/// Creates whatever is missing of the schemas and the history table, in one transaction, and says what it did.
+/// Without a `baseline` it refuses to start a history beside objects that nothing explains.
+pub fn Home.prepare(h: Home, mut c: pg.Conn, baseline: Option<Entry>) -> Vec<str>
     needs { std.sys.Net, std.sys.Poll } fails { pg.Error, std.Malformed, bloodway.fault.Fault }
 {
     let missing: Vec<str> = []
     for s in h.schemas { if !has_schema(mut c, s)? { missing.push(s.clone()) } }
-    if missing.len() == 0 {
+    let exists = h.exists(mut c)?
+    if exists && missing.len() == 0 { return [] }
+    if !exists && missing.len() == 0 && baseline is .None {
         let full = h.non_empty(mut c)?
         if full.len() > 0 {
-            fail bloodway.fault.Fault { message: "Found non-empty schema(s) ${h.quoted_schemas(full)} but no schema history table ${h.qualified()}" }
+            fail bloodway.fault.Fault { message: "Found non-empty schema(s) ${h.quoted_schemas(full)} but no schema history table. Run baseline first to start a history there" }
         }
     }
-    let q = h.qualified()
+    let done: Vec<str> = []
     let sql = "BEGIN;\n"
-    for s in missing { sql.push("CREATE SCHEMA ${quoted(s)};\n") }
-    sql.push("CREATE TABLE $q (\n    \"installed_rank\" INT NOT NULL,\n    \"version\" VARCHAR(50),\n    \"description\" VARCHAR(200) NOT NULL,\n")
-    sql.push("    \"type\" VARCHAR(20) NOT NULL,\n    \"script\" VARCHAR(1000) NOT NULL,\n    \"checksum\" INTEGER,\n    \"installed_by\" VARCHAR(100) NOT NULL,\n")
-    sql.push("    \"installed_on\" TIMESTAMP NOT NULL DEFAULT now(),\n    \"execution_time\" INTEGER NOT NULL,\n    \"success\" BOOLEAN NOT NULL\n);\n")
-    sql.push("ALTER TABLE $q ADD CONSTRAINT ${quoted("${h.table}_pk")} PRIMARY KEY (\"installed_rank\");\n")
-    sql.push("CREATE INDEX ${quoted("${h.table}_s_idx")} ON $q (\"success\");\n")
+    for s in missing {
+        sql.push("CREATE SCHEMA ${quoted(s)};\n")
+        done.push("Created schema ${quoted(s)}")
+    }
+    let rank: i64 = 0
+    if exists {
+        rank = number(ask_one(mut c, "SELECT coalesce(max(installed_rank) + 1, 0) FROM ${h.qualified()}", [])?)?
+    } else {
+        sql.push(h.table_sql())
+        done.push("Created schema history table ${h.qualified()}")
+    }
     let _ = c.simple_query(sql)?
+    if !exists && baseline is .Some(b) {
+        h.add(mut c, 1, b)?
+        rank = 2
+    }
     if missing.len() > 0 {
-        h.add(mut c, 0, Entry {
+        h.add(mut c, rank, Entry {
             version: .None, description: "<< Flyway Schema Creation >>", kind: "SCHEMA", script: h.quoted_schemas(missing), checksum: .None,
             execution_ms: 0, success: true,
         })?
     }
     let _ = c.simple_query("COMMIT")?
-    missing
+    done
+}
+
+/// The same statements Flyway runs, so `pg_dump` can't tell the difference.
+priv fn Home.table_sql(h: Home) -> str {
+    let q = h.qualified()
+    """
+    CREATE TABLE $q (
+        "installed_rank" INT NOT NULL,
+        "version" VARCHAR(50),
+        "description" VARCHAR(200) NOT NULL,
+        "type" VARCHAR(20) NOT NULL,
+        "script" VARCHAR(1000) NOT NULL,
+        "checksum" INTEGER,
+        "installed_by" VARCHAR(100) NOT NULL,
+        "installed_on" TIMESTAMP NOT NULL DEFAULT now(),
+        "execution_time" INTEGER NOT NULL,
+        "success" BOOLEAN NOT NULL
+    );
+    ALTER TABLE $q ADD CONSTRAINT ${quoted("${h.table}_pk")} PRIMARY KEY ("installed_rank");
+    CREATE INDEX ${quoted("${h.table}_s_idx")} ON $q ("success");
+    """
+}
+
+/// Removes the rows of failed migrations and returns how many there were.
+pub fn Home.remove_failed(h: Home, mut c: pg.Conn) -> i64 needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    c.exec("DELETE FROM ${h.qualified()} WHERE NOT success", [], 0, .None)?
+}
+
+/// Makes a row agree with its file.
+pub fn Home.align(h: Home, mut c: pg.Conn, rank: i64, m: bloodway.plan.Migration) needs { std.sys.Net, std.sys.Poll } fails { pg.Error, std.Malformed } {
+    let sql = "UPDATE ${h.qualified()} SET description = $$1, type = 'SQL', checksum = ${m.checksum} WHERE installed_rank = $rank"
+    let _ = ask(mut c, sql, [bloodway.plan.short_description(m.description)])?
 }
 
 /// The advisory lock Flyway takes for this table: a fixed number plus Java's `hashCode` of its quoted name.

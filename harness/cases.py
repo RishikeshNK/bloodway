@@ -5,7 +5,7 @@ stay for later steps; None deletes one. "sql: ..." runs setup SQL directly. Cont
 """
 
 T = "CREATE TABLE %s (id integer PRIMARY KEY, note text);\n"
-MIGRATE, INFO, VALIDATE = ("migrate", {}), ("info", {}), ("validate", {})
+MIGRATE, INFO, VALIDATE, REPAIR = ("migrate", {}), ("info", {}), ("validate", {}), ("repair", {})
 # Flyway's default lock transaction makes CREATE INDEX CONCURRENTLY wait forever; its docs prescribe this.
 SESSION_LOCK = "migrate -postgresql.transactional.lock=false"
 BASE = {"V1__one.sql": T % "one", "V2__two.sql": T % "two"}
@@ -205,4 +205,44 @@ CREATE TABLE last_one (case_ text DEFAULT CASE WHEN true THEN 'x;' ELSE 'y' END)
     "settings_leak_between_files": [("migrate", {"V1__one.sql": T % "one" + "SET statement_timeout = '7s';\n",
         "V2__two.sql": "CREATE TABLE two AS SELECT current_setting('statement_timeout') AS v;\n"})],
     "failed_row_from_before": [(SESSION_LOCK, dict(BASE, **{"V3__v.sql": "VACUUM nope;\n"})), ("migrate", {"V3__v.sql": "VACUUM one;\n", "V4__x.sql": T % "x"}), INFO],
+
+    # --- baseline ---
+    "baseline": [("sql: CREATE TABLE old ()", {}), ("migrate", BASE), ("baseline", {}), INFO, VALIDATE, MIGRATE, INFO, VALIDATE,
+                 ("baseline", {}), ("baseline -baselineVersion=2", {}), ("baseline -baselineDescription=other", {})],
+    "baseline_options": [("baseline -baselineVersion=2_0 -baselineDescription=start", {"V%d__t.sql" % i: T % ("t%d" % i) for i in (1, 2, 3)}),
+                         INFO, MIGRATE, INFO, ("validate", {"V1__t.sql": "changed", "V2__t.sql": "changed"})],
+    "baseline_new_schemas": [("baseline -schemas=app,b", BASE), ("info -schemas=app,b", {}), ("migrate -schemas=app,b", {}), ("baseline -schemas=app,b", {})],
+    "baseline_after_migrate": [("migrate", BASE), ("baseline", {})],
+    "baseline_empty_history": [MIGRATE, ("baseline", {})],
+    "baseline_after_schema_creation": [("migrate -schemas=app", {}), ("baseline -schemas=app -baselineVersion=0", {}), ("baseline -schemas=app", {})],
+    "baseline_ignores_files": [("baseline", {"V1__one.sql": T % "one", "V1_0__again.sql": T % "again", "R__u.sql": "${nope}"})],
+    "baseline_bad_version": [("baseline -baselineVersion=abc", {})],
+    "baseline_table_and_repeatable": [("baseline -table=h -baselineVersion=5", dict(BASE, **{"V6__x.sql": T % "x", "R__r.sql": "SELECT 1;\n"})),
+                                      ("migrate -table=h", {}), ("info -table=h", {})],
+
+    # --- repair ---
+    "repair_nothing": [REPAIR, ("repair", BASE), MIGRATE, REPAIR, INFO],
+    "repair_failed": [(SESSION_LOCK, dict(BASE, **{"V3__v.sql": "VACUUM nope;\n", "R__r.sql": "SELECT 1;\n"})), REPAIR, INFO,
+                      ("migrate", {"V3__v.sql": "VACUUM one;\n"}), INFO, VALIDATE],
+    "repair_failed_repeatable": [(SESSION_LOCK, dict(BASE, **{"R__r.sql": "VACUUM nope;\n"})), VALIDATE, REPAIR, INFO, ("migrate", {"R__r.sql": "VACUUM one;\n"}), INFO],
+    "repair_edited": [("migrate", dict(BASE, **{"R__r.sql": "SELECT 1;\n"})),
+                      ("repair", {"V1__one.sql": T % "one" + "-- edited\n", "V2__two.sql": None, "V2__zwei.sql": T % "two", "R__r.sql": "SELECT 2;\n"}),
+                      INFO, VALIDATE, MIGRATE, VALIDATE],
+    "repair_missing": [("migrate", dict(BASE, **{"V3__three.sql": T % "three", "R__r.sql": "SELECT 1;\n"})), ("repair", {"V2__two.sql": None, "R__r.sql": None}),
+                       INFO, VALIDATE, MIGRATE, REPAIR, INFO, ("info", {"V2__two.sql": "SELECT 'again';\n", "R__r.sql": "SELECT 1;\n"}),
+                       MIGRATE, ("migrate -outOfOrder=true", {}), INFO, VALIDATE],
+    "repair_future": [("migrate", dict(BASE, **{"V3__three.sql": T % "three"})), ("repair", {"V3__three.sql": None}), INFO, VALIDATE],
+    "repair_failed_and_missing": [(SESSION_LOCK, dict(BASE, **{"V3__v.sql": "VACUUM nope;\n"})), ("repair", {"V1__one.sql": None, "V3__v.sql": None}), INFO, VALIDATE],
+    "repair_all_files_gone": [("migrate", dict(BASE, **{"R__r.sql": "SELECT 1;\n"})), ("repair", {"V1__one.sql": None, "V2__two.sql": None, "R__r.sql": None}), INFO, VALIDATE],
+    "repair_type_and_checksum": [("migrate", BASE), ("sql: UPDATE flyway_schema_history SET type = 'JDBC' WHERE installed_rank = 1", {}),
+                                 ("sql: UPDATE flyway_schema_history SET checksum = NULL WHERE installed_rank = 2", {}), INFO, VALIDATE, REPAIR, INFO, VALIDATE],
+    "repair_repeatable_raw_checksum": [("migrate -placeholders.who='${who}'", {"R__r.sql": "SELECT '${who}';\n"}), ("info -placeholders.who=ann", {}),
+                                       ("repair -placeholders.who=ann", {}), ("info -placeholders.who=ann", {}), ("info -placeholders.who=bob", {})],
+    "repair_out_of_order": [("migrate", {"V1__one.sql": T % "one", "V3__three.sql": T % "three"}), ("migrate -outOfOrder=true", {"V2__two.sql": T % "two"}),
+                            ("repair", {"V2__two.sql": T % "two" + "-- x\n"}), INFO, VALIDATE],
+    "repair_with_schema_and_baseline": [("baseline -schemas=app -baselineVersion=1", BASE), ("migrate -schemas=app", {}),
+                                        ("repair -schemas=app", {"V1__one.sql": "changed\n", "V2__two.sql": "changed\n"}), ("info -schemas=app", {}), ("validate -schemas=app", {})],
+    "repair_unapplied_problem_files": [("migrate", BASE), ("repair", {"V3__p.sql": "${nope}", "V4__v.sql": "VACUUM;\nSELECT 1;\n"}), INFO],
+    "schemas_added_later": [("migrate -schemas=a", {"V1__one.sql": T % "one"}), ("info -schemas=a,b", {}), ("migrate -schemas=a,b", {"V2__two.sql": T % "b.two"}),
+                            ("info -schemas=a,b", {}), ("migrate -schemas=a,b,c", {}), ("baseline -schemas=a,b,c,d", {}), ("info -schemas=a", {})],
 }

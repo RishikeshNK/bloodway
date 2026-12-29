@@ -222,6 +222,38 @@ pub fn pending(rows: Vec<Row>) -> Vec<u64> {
     out
 }
 
+/// A change `repair` makes to a history row. `applied` and `file` index the lists given to `rows`.
+@derive(Copy)
+pub enum Fix {
+    /// The file is gone: add a DELETE row for it.
+    MarkDeleted { applied: u64 },
+    /// The file changed: copy its checksum and description into the row.
+    Align { applied: u64, file: u64 },
+}
+
+/// What `repair` changes once failed rows are gone. `rows` were made with `out_of_order` on.
+pub fn fixes(rows: Vec<Row>, files: Vec<Migration>, history: Vec<Applied>) -> Vec<Fix> {
+    let gone: Vec<Fix> = []
+    let changed: Vec<Fix> = []
+    for r in rows {
+        let .Some(i) = r.applied else { continue }
+        let a = history.get_view(i)
+        let .Some(h) = a else { continue }
+        if h.is_synthetic() { continue }
+        if r.state == State.Missing || r.state == State.FailedMissing { gone.push(.MarkDeleted(i)) }
+        let .Some(f) = r.file else { continue }
+        let stale = if h.version is .Some(_) {
+            !h.matches_checksum(files[f]) || h.description != short_description(files[f].description)
+        } else {
+            // Any other change to a repeatable migration means it has to run again.
+            h.matches_checksum(files[f]) && !(h.checksum is .Some(c) && c == files[f].checksum)
+        }
+        if stale { changed.push(.Align { applied: i, file: f }) }
+    }
+    for c in changed { gone.push(c) }
+    gone
+}
+
 /// Flyway cuts long names to fit their columns, counting in UTF-16 units.
 pub fn short_description(text: str) -> str { shorten(text, 200, "", "...") }
 

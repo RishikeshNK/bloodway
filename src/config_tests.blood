@@ -79,7 +79,6 @@ test "refuses settings it would otherwise get wrong" {
     assert problem(base, [], "[flyway]\ntable = 1.5").contains("wrong type")
     assert problem(base, [], "[environments.default]\npassword = \"$${env.X}\"").contains("resolvers")
     assert problem(["migrate", "-locations=sql"], [], "").contains("no database URL")
-    assert problem(["migrate", "-url=postgresql://u@localhost/d"], [], "").contains("no migration locations")
 }
 
 test "database URLs" {

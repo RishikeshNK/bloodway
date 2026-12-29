@@ -6,6 +6,7 @@ pub struct Found { pub migrations: Vec<bloodway.plan.Migration>, pub warnings: V
 /// Every migration under `locations`, in the order they run. `values` are the placeholders, needed
 /// because a repeatable migration's checksum covers its text after they are replaced.
 pub fn find(locations: Vec<str>, values: Map<str, str>) -> Found needs { std.sys.Fs } fails { bloodway.fault.Fault } {
+    if locations.len() == 0 { fail bloodway.fault.Fault { message: "no migration locations: set -locations=filesystem:DIR, FLYWAY_LOCATIONS or locations in flyway.toml" } }
     let out = Found { migrations: [], warnings: [] }
     for root in roots(locations)? {
         let real = std.sys.Fs.resolve(root) ?? ""

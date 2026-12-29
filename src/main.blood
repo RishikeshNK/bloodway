@@ -11,11 +11,14 @@ commands:
   migrate    run pending migrations
   info       show every migration and its state; --json for JSON
   validate   check applied migrations against the files
+  baseline   start a history for a database that already has objects
+  repair     remove failed rows, mark missing migrations deleted, accept edited files
 
 settings, under Flyway's names (as a flag, a FLYWAY_* variable, or in flyway.toml; flags win, then variables):
   -url=jdbc:postgresql://HOST:PORT/DATABASE   -user=NAME   -password=SECRET (better: FLYWAY_PASSWORD)
   -locations=filesystem:DIR,...               -table=flyway_schema_history
   -defaultSchema=NAME   -schemas=A,B          -placeholders.NAME=VALUE
+  -baselineVersion=1    -baselineDescription=TEXT
   -outOfOrder=true      -lockRetryCount=50    -environment=NAME   -configFiles=A.toml,B.toml
 
   --allow-remote   connect to a host other than this machine
@@ -59,11 +62,13 @@ priv fn start(mut password: str)
     let main = pg.connect(config.db)?
     defer main.close()
     let home = bloodway.history.find_home(mut main, config)?
+    if args.command == "baseline" { return baseline(config, home, mut main)? }
     let values = placeholders(config, home)?
     let found = bloodway.files.find(config.locations, values)?
     for w in found.warnings { std.sys.Stdio.eprintln("WARNING: $w") }
     match args.command {
         "info" => info(config, home, found.migrations, mut main, args.json)?,
+        "repair" => repair(config, home, found.migrations, mut main)?,
         "validate" => validate(config, home, found.migrations, mut main)?,
         _ => migrate(config, home, found.migrations, values, mut main)?,
     }
@@ -157,10 +162,7 @@ priv fn migrate(config: bloodway.config.Config, home: bloodway.history.Home, fil
     bloodway.migrate.check_supported(files, bloodway.plan.pending(rows), values)?
 
     home.lock(mut main, config.lock_retries)?
-    if !home.exists(mut main)? {
-        for s in home.create(mut main)? { say("Created schema \"$s\"")? }
-        say("Created schema history table ${home.qualified()}")?
-    }
+    for line in home.prepare(mut main, .None)? { say(line)? }
     // Migrations run on their own connection, so nothing in them can release the lock.
     let work = pg.connect(config.db)?
     defer work.close()
@@ -185,4 +187,71 @@ priv fn migrate(config: bloodway.config.Config, home: bloodway.history.Home, fil
     }
     home.unlock(mut main)?
     say(if count == 0 { "Schema \"${home.schema}\" is up to date. No migration necessary." } else { "Successfully applied $count migrations to schema \"${home.schema}\"" })?
+}
+
+/// Starts a history at a version, for a database whose earlier changes were made by hand.
+priv fn baseline(config: bloodway.config.Config, home: bloodway.history.Home, mut main: pg.Conn)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { pg.Error, std.Malformed, std.sys.IoError, bloodway.fault.Fault }
+{
+    let .Some(version) = bloodway.version.Version.parse(config.baseline_version) else { fail bloodway.fault.Fault { message: "baselineVersion may only contain digits and dots" } }
+    let description = config.baseline_description.clone()
+    home.lock(mut main, config.lock_retries)?
+    let existed = home.exists(mut main)?
+    let entry = bloodway.history.Entry {
+        version: .Some(version.text.clone()), description: description.clone(), kind: "BASELINE", script: description.clone(), checksum: .None, execution_ms: 0, success: true,
+    }
+    for line in home.prepare(mut main, .Some(entry))? { say(line)? }
+    if existed {
+        let cannot = "Unable to baseline schema history table ${home.qualified()}"
+        let history = home.read(mut main, -1)?
+        let same = false
+        for a in history {
+            if a.kind != "BASELINE" { continue }
+            same = a.version is .Some(v) && v == version && a.description == description
+            if !same {
+                let was = if a.version is .Some(v) { v.text.clone() } else { "" }
+                fail bloodway.fault.Fault { message: "$cannot with (${version.text},$description) as it has already been baselined with ($was,${a.description})" }
+            }
+            break
+        }
+        if !same {
+            fail bloodway.fault.Fault { message: if history.len() == 0 { "$cannot as it already exists, and is empty.\nDelete the schema history table, and run baseline again." } else { "$cannot as it already contains migrations" } }
+        }
+    }
+    home.unlock(mut main)?
+    say("Schema \"${home.schema}\" is baselined at version ${version.text}")?
+}
+
+/// Makes the history agree with the files. Never touches anything but the history table.
+priv fn repair(config: bloodway.config.Config, home: bloodway.history.Home, files: Vec<bloodway.plan.Migration>, mut main: pg.Conn)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { pg.Error, std.Malformed, std.sys.IoError, bloodway.fault.Fault }
+{
+    if !home.exists(mut main)? { say("There is no schema history table yet, so there is nothing to repair")?; return }
+    home.lock(mut main, config.lock_retries)?
+    let _ = main.simple_query("BEGIN")?
+    let failed = home.remove_failed(mut main)?
+    let lines: Vec<str> = []
+    if failed > 0 { lines.push("Removed $failed failed migrations") }
+    let history = home.read(mut main, -1)?
+    let rank = if history.len() > 0 { history[history.len() - 1].rank + 1 } else { 1 }
+    for fix in bloodway.plan.fixes(bloodway.plan.rows(files, history, true), files, history) {
+        match fix {
+            .MarkDeleted(i) => {
+                home.add(mut main, rank, bloodway.history.Entry {
+                    version: if history[i].version is .Some(v) { Option.Some(v.text.clone()) } else { Option<str>.None }, description: history[i].description.clone(),
+                    kind: "DELETE", script: history[i].script.clone(), checksum: history[i].checksum, execution_ms: 0, success: history[i].success,
+                })?
+                rank += 1
+                lines.push("Marked ${history[i].script} as deleted")
+            }
+            .Align { applied, file } => {
+                home.align(mut main, history[applied].rank, files[file])?
+                lines.push("Accepted the current ${files[file].script}")
+            }
+        }
+    }
+    let _ = main.simple_query("COMMIT")?
+    home.unlock(mut main)?
+    for line in lines { say(line)? }
+    say("Repaired schema history table ${home.qualified()}: ${lines.len()} changes")?
 }
