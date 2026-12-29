@@ -16,4 +16,5 @@ clean() {
 clean "$tool" migrate
 clean "$tool" info
 clean "$tool" validate
+printf "\n\n== Flyway checks Bloodway's work ==\n"
 clean /opt/homebrew/bin/flyway validate

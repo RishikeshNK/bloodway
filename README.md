@@ -1,28 +1,89 @@
+![bloodway: Flyway SQL migrations for PostgreSQL, without Java. Flyway runs V1 to V3, bloodway runs V4 and V5, on the same database.](docs/images/banner.svg)
+
 # bloodway
 
-Runs existing [Flyway](https://github.com/flyway/flyway) SQL migrations against PostgreSQL without Java. It reads the same files and the same history table, so a database can move between Flyway and `bloodway` in either direction.
+Run your existing [Flyway](https://github.com/flyway/flyway) SQL migrations against PostgreSQL, without Java. `bloodway` reads the same
+files and writes the same history table, so a database can move between the two tools in either direction.
 
-It is written in [Blood](https://github.com/anomalyco/blood) and compared, case by case, with Flyway OSS 13.12.0 on PostgreSQL 17. Anything that differs or has not been tested is in [COMPAT.md](COMPAT.md).
+- **The same results as Flyway.** Real Flyway and `bloodway` are [compared on 118 cases](docs/testing.md), each alone and
+  most again with the two taking turns on one database. History, schema, data and success or failure must match.
+- **Fast.** With 100 migrations, `info` takes [18 ms instead of 831](#speed).
+- **Small.** One 2.2 MB program and 3 to 6 MB of memory. No Java to install.
+- **Careful.** A migration that runs in a transaction saves its history row in the same one. Callbacks, scripts and other
+  unsupported migrations are refused before your database changes.
 
-**Before you rely on it:** Blood is pre-alpha, and its TLS code has not been audited. `bloodway` refuses to connect to any host but this machine unless you pass `--allow-remote`.
+> [!WARNING]
+> `bloodway` is new, and [Blood](https://github.com/anomalyco/blood), the language it is written in, is pre-alpha. Blood's TLS code has not been audited,
+> so `bloodway` only connects to this machine unless you pass `--allow-remote`. Try it on a copy of your database first.
+
+## Switch tools whenever you like
+
+Flyway has already run V1 and V2. `bloodway` picks up from there, building an index with `CREATE INDEX CONCURRENTLY`:
+
+```console
+$ bloodway migrate
+Applied migration to version 3 - orders index (1 ms)
+Applied repeatable migration names (0 ms)
+Successfully applied 2 migrations to schema "public"
+
+$ bloodway info
+Schema version: 3
++------------+---------+--------------+------+---------------------+---------+
+| Category   | Version | Description  | Type | Installed On        | State   |
++------------+---------+--------------+------+---------------------+---------+
+| Versioned  | 1       | people       | SQL  | 2026-12-29 08:54:29 | Success |
+| Versioned  | 2       | orders       | SQL  | 2026-12-29 08:54:29 | Success |
+| Versioned  | 3       | orders index | SQL  | 2026-12-29 08:54:30 | Success |
+| Repeatable |         | names        | SQL  | 2026-12-29 08:54:30 | Success |
++------------+---------+--------------+------+---------------------+---------+
+```
+
+Then Flyway takes over again, and finds nothing wrong and nothing left to do:
+
+```console
+$ flyway migrate
+Successfully validated 4 migrations (execution time 00:00.042s)
+Current version of schema "public": 3
+Schema "public" is up to date. No migration necessary.
+```
+
+This is real output. The connection flags and Flyway's version header are left out.
+
+## Speed
+
+Time to run each command, from start to exit. Shorter is better.
+
+[![Bars for bloodway and Flyway. With 100 migrations, info takes 18 ms and 831 ms, and migrate takes 125 ms and 1,165 ms.](docs/images/benchmark.svg)](docs/benchmarks.md)
+
+Most of the difference is startup, so it matters most in CI, containers and tests. Migrations whose SQL is slow take about
+as long with either tool, because PostgreSQL does that work. [Benchmarks](docs/benchmarks.md) has every figure, how it was measured and what it
+doesn't show.
 
 ## Build
 
-Needs Blood 0.0.26 exactly (pinned in `package.blood`).
+You need Blood 0.0.26 exactly.
 
-    scripts/build.sh      # writes ./bloodway
-    scripts/demo.sh       # tries it on a throwaway database, then has Flyway validate the result
+```sh
+git clone https://github.com/RishikeshNK/bloodway && cd bloodway
+scripts/build.sh      # writes ./bloodway
+scripts/demo.sh       # tries it on a throwaway database, then has Flyway check the result
+```
+
+The demo also needs PostgreSQL 17 and Flyway 13.12.0, both from Homebrew.
 
 ## Use
 
-    export FLYWAY_PASSWORD=...
-    ./bloodway info     -url=jdbc:postgresql://localhost:5432/app -user=app -locations=filesystem:sql
-    ./bloodway migrate  -url=jdbc:postgresql://localhost:5432/app -user=app -locations=filesystem:sql
-    ./bloodway validate -url=jdbc:postgresql://localhost:5432/app -user=app -locations=filesystem:sql
+Settings have Flyway's names, and `flyway.toml` works too. Start with `info`, which changes nothing:
+
+```sh
+export FLYWAY_PASSWORD=...
+./bloodway info    -url=jdbc:postgresql://localhost:5432/app -user=app -locations=filesystem:sql
+./bloodway migrate -url=jdbc:postgresql://localhost:5432/app -user=app -locations=filesystem:sql
+```
 
 | Command | What it does |
-|---|---|
-| `migrate` | Runs pending migrations, each in its own transaction together with its history row |
+| --- | --- |
+| `migrate` | Runs pending migrations |
 | `info` | Shows every migration and its state; `--json` prints JSON |
 | `validate` | Checks the applied migrations against the files |
 | `baseline` | Starts a history for a database that already has objects |
@@ -30,60 +91,36 @@ Needs Blood 0.0.26 exactly (pinned in `package.blood`).
 
 The exit status is 0 on success and 1 on any failure. Errors and warnings go to standard error.
 
-### Migration files
+## Will it work for my project?
 
-- `V<version>__<description>.sql` runs once, in version order. `1.2` and `1_2` are the same version, and so are `1` and `1.0`.
-- `R__<description>.sql` runs after those, in description order, whenever its content changes.
-- `V1__x.sql.conf` next to a file may hold `executeInTransaction=false`.
+| Your project has | |
+| --- | --- |
+| `V` and `R` SQL files, placeholders, `flyway.toml` | Yes |
+| `CREATE INDEX CONCURRENTLY`, `VACUUM` and other statements that can't run in a transaction | Yes, in a file of their own |
+| Several `migrate` runs at once, even with Flyway | Yes, they wait for each other |
+| Java or script migrations, callbacks, `B` baseline files, `COPY ... FROM STDIN` | No, refused before anything runs |
+| `flyway.conf` as the only config file | No, move it to `flyway.toml` |
+| `clean` or `undo` | No; `U` files are ignored with a warning |
+| A transaction-mode connection pooler | No, connect to PostgreSQL directly |
 
-Locations are searched recursively, following symbolic links and skipping hidden folders. `${name}` placeholders are replaced in both kinds, along with Flyway's own `${flyway:defaultSchema}`, `user`, `database`, `timestamp`, `filename`, `workingDirectory`, `table` and `environment`.
+[COMPAT.md](COMPAT.md) lists every known difference.
 
-Statements that can't run in a transaction, such as `CREATE INDEX CONCURRENTLY` and `VACUUM`, run without one. A file may not mix them with ordinary statements.
+## Documentation
 
-## Settings
+| Page | Read it to |
+| --- | --- |
+| [Settings and files](docs/settings.md) | See every flag, variable and `flyway.toml` key, and how files are named and found |
+| [When a migration fails](docs/when-it-fails.md) | Recover from an error or a killed run |
+| [Compatibility](COMPAT.md) | See what differs from Flyway, and what is untested |
+| [Benchmarks](docs/benchmarks.md) | See every figure, and run them yourself |
+| [How it is tested](docs/testing.md) | Run the checks, or add a case |
 
-The names are Flyway's. A flag beats a variable, which beats the config file.
+## Status
 
-| Flag | Variable | `flyway.toml` |
-|---|---|---|
-| `-url` | `FLYWAY_URL` | `url` in `[environments.default]` |
-| `-user` | `FLYWAY_USER` | `user` in `[environments.default]` |
-| `-password` | `FLYWAY_PASSWORD` | `password` in `[environments.default]` |
-| `-schemas` | `FLYWAY_SCHEMAS` | `schemas` in `[environments.default]` |
-| `-locations` | `FLYWAY_LOCATIONS` | `locations` in `[flyway]` |
-| `-defaultSchema` | `FLYWAY_DEFAULT_SCHEMA` | `defaultSchema` in `[flyway]` |
-| `-table` | `FLYWAY_TABLE` | `table` in `[flyway]` |
-| `-outOfOrder` | `FLYWAY_OUT_OF_ORDER` | `outOfOrder` in `[flyway]` |
-| `-placeholders.NAME` | `FLYWAY_PLACEHOLDERS_NAME` | `NAME` in `[flyway.placeholders]` |
-| `-lockRetryCount` | `FLYWAY_LOCK_RETRY_COUNT` | `lockRetryCount` in `[flyway]` |
-| `-baselineVersion` | `FLYWAY_BASELINE_VERSION` | `baselineVersion` in `[flyway]` |
-| `-baselineDescription` | `FLYWAY_BASELINE_DESCRIPTION` | `baselineDescription` in `[flyway]` |
-| `-environment` | `FLYWAY_ENVIRONMENT` | `environment` in `[flyway]` |
-| `-configFiles` | `FLYWAY_CONFIG_FILES` | |
+Version 0.1.0, tested only on macOS (Apple silicon) with PostgreSQL 17.12 and Flyway OSS 13.12.0. Linux, Windows and other
+PostgreSQL versions are [untested](COMPAT.md#untested).
 
-`flyway.toml` and then `flyway.user.toml` are read from the working directory, unless `-configFiles` names others. Flyway 13 treats TOML as its current format, so the older `flyway.conf` is not supported: if one is there with no TOML file, `bloodway` stops and says so.
+## Licence
 
-Any other Flyway setting is refused unless it has Flyway's default value. Unknown `FLYWAY_*` variables only give a warning. As in Flyway, TOML outside `[flyway]` and `[environments]` is not looked at.
-
-As under Flyway, the session uses this machine's time zone (or `TZ`), not the server's.
-
-Database URLs may be `jdbc:postgresql://host:port/db` or `postgresql://user:password@host:port/db`. Prefer `FLYWAY_PASSWORD` to `-password` or a password in the URL: other users of the machine can see a process's arguments.
-
-## When a migration fails
-
-The error names the file, line, statement and PostgreSQL's message.
-
-- **In a transaction (the usual case):** everything is rolled back, including the history row. Fix the file and run `migrate` again.
-- **Outside one:** earlier statements in the file have taken effect. `bloodway` says so. Clean up, run `repair` if `info` shows the migration as failed, then `migrate`. A failed `CREATE INDEX CONCURRENTLY` leaves an invalid index that has to be dropped first.
-- **`bloodway` was killed:** a migration in a transaction is rolled back by the server and shows as pending. One outside a transaction may have finished without its history row; check what it did before running it again.
-
-Two runs at once are safe, also when one of them is Flyway: both take the same advisory lock. Connect straight to PostgreSQL or through a session-mode pooler, because the lock belongs to the session.
-
-## Develop
-
-    scripts/check.sh                 # type check, lint, unit tests, build, comparison with saved Flyway results
-    harness/behavior.py              # concurrency, killed runs, locking against Flyway, refusals, password leaks
-    harness/compare.py check         # every case again with Flyway itself, and with the two taking turns
-    harness/compare.py record        # save Flyway's results after adding a case to harness/cases.py
-
-All of them start a throwaway PostgreSQL cluster on a free port and delete it afterwards. They need PostgreSQL 17, and the last three need Flyway 13.12.0.
+[Apache 2.0](LICENSE). `bloodway` is an independent project, not made or endorsed by Redgate, who make Flyway. Parts of it derive from Flyway's
+source, whose notice is in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

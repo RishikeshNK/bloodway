@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 400" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" role="img">
+<title>bloodway: Flyway SQL migrations for PostgreSQL, without Java</title>
+<defs>
+<linearGradient id="ground" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#12080b"/><stop offset="1" stop-color="#35090f"/></linearGradient>
+<linearGradient id="flow" gradientUnits="userSpaceOnUse" x1="500" y1="0" x2="660" y2="0"><stop offset="0" stop-color="#8b8f99"/><stop offset="1" stop-color="#f23b53"/></linearGradient>
+<radialGradient id="glow"><stop offset="0" stop-color="#f23b53" stop-opacity=".45"/><stop offset="1" stop-color="#f23b53" stop-opacity="0"/></radialGradient>
+<path id="way" d="M-20 302C50 302 80 262 150 262S250 312 325 312S425 262 500 262S600 312 675 312S775 262 850 262S960 284 1080 284"/>
+<clipPath id="card"><rect width="1280" height="400" rx="20"/></clipPath>
+</defs>
+<g clip-path="url(#card)">
+<rect width="1280" height="400" fill="url(#ground)"/>
+<ellipse cx="1110" cy="250" rx="330" ry="260" fill="url(#glow)"/>
+<g fill="none" stroke-linecap="round">
+<use href="#way" stroke="url(#flow)" stroke-width="30" opacity=".16"/>
+<use href="#way" stroke="url(#flow)" stroke-width="8"/>
+</g>
+<text x="64" y="132" font-size="96" font-weight="800" letter-spacing="-3" fill="#fff"><tspan fill="#f23b53">blood</tspan>way</text>
+<text x="68" y="184" font-size="28" fill="#e3d5d8">Flyway SQL migrations for PostgreSQL, without Java</text>
+<g font-size="21" font-weight="700" text-anchor="middle" fill="#fff" stroke-width="5">
+<g stroke="#8b8f99"><circle cx="150" cy="262" r="29" fill="#1c1417"/><circle cx="325" cy="312" r="29" fill="#1c1417"/><circle cx="500" cy="262" r="29" fill="#1c1417"/></g>
+<g stroke="#f23b53"><circle cx="675" cy="312" r="29" fill="#3d0c15"/><circle cx="850" cy="262" r="29" fill="#3d0c15"/></g>
+<text x="150" y="269">V1</text><text x="325" y="319">V2</text><text x="500" y="269">V3</text><text x="675" y="319">V4</text><text x="850" y="269">V5</text>
+</g>
+<g font-size="19" text-anchor="middle"><text x="325" y="373" fill="#b3b6be">run by Flyway</text><text x="762" y="373" fill="#ff8493">run by bloodway</text></g>
+<g stroke="#f23b53" stroke-width="5">
+<path d="M1040 196V336C1040 356 1078 372 1125 372S1210 356 1210 336V196" fill="#2a0a11"/>
+<path d="M1040 262V336C1040 356 1078 372 1125 372S1210 356 1210 336V262C1210 282 1172 298 1125 298S1040 282 1040 262Z" fill="#b51e34" stroke="none"/>
+<path d="M1040 262C1040 282 1078 298 1125 298S1210 282 1210 262M1040 196V336C1040 356 1078 372 1125 372S1210 356 1210 336V196" fill="none"/>
+<ellipse cx="1125" cy="196" rx="85" ry="34" fill="#3d0c15"/>
+</g>
+</g>
+</svg>
